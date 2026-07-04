@@ -57,7 +57,7 @@ func (c *Client) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := client.Models.List(ctx); err != nil {
+	if _, _, err := client.Models.List(ctx); err != nil {
 		return wrapSDKError(err, "")
 	}
 	return nil
@@ -68,7 +68,7 @@ func (c *Client) UserID(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	user, err := client.User.GetUser(ctx)
+	user, _, err := client.User.GetUser(ctx)
 	if err != nil {
 		return "", wrapSDKError(err, "")
 	}
@@ -86,7 +86,7 @@ func (c *Client) CreateTranscript(ctx context.Context, req el.CreateTranscriptRe
 	if err != nil {
 		return nil, err
 	}
-	transcript, err := client.STT.CreateTranscript(ctx, req)
+	transcript, _, err := client.STT.CreateTranscript(ctx, req)
 	if err != nil {
 		return nil, wrapSDKError(err, "could not parse ElevenLabs transcript response")
 	}
@@ -101,7 +101,7 @@ func (c *Client) SubmitTranscriptWebhook(ctx context.Context, req el.CreateTrans
 	if err != nil {
 		return nil, err
 	}
-	response, err := client.STT.SubmitTranscriptWebhook(ctx, req)
+	response, _, err := client.STT.SubmitTranscriptWebhook(ctx, req)
 	if err != nil {
 		return nil, wrapSDKError(err, "could not parse ElevenLabs webhook response")
 	}
@@ -116,7 +116,7 @@ func (c *Client) GetTranscript(ctx context.Context, id string) (*el.Transcript, 
 	if err != nil {
 		return nil, err
 	}
-	transcript, err := client.STT.GetTranscript(ctx, id)
+	transcript, _, err := client.STT.GetTranscript(ctx, id)
 	if err != nil {
 		return nil, wrapSDKError(err, "could not parse ElevenLabs transcript response")
 	}
@@ -126,16 +126,16 @@ func (c *Client) GetTranscript(ctx context.Context, id string) (*el.Transcript, 
 	return transcript, nil
 }
 
-func (c *Client) DeleteTranscriptWithResponse(ctx context.Context, id string) (*el.Response[any], error) {
+func (c *Client) DeleteTranscript(ctx context.Context, id string) error {
 	client, err := c.sdkClient()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	resp, err := client.STT.DeleteTranscriptWithResponse(ctx, id)
+	_, err = client.STT.DeleteTranscript(ctx, id)
 	if err != nil {
-		return nil, wrapSDKError(err, "")
+		return wrapSDKError(err, "")
 	}
-	return resp, nil
+	return nil
 }
 
 func (c *Client) sdkClient() (*el.Client, error) {
@@ -145,12 +145,16 @@ func (c *Client) sdkClient() (*el.Client, error) {
 	if err := validateBaseURL(c.BaseURL); err != nil {
 		return nil, err
 	}
-	return el.NewClient(
-		c.APIKey,
+	client, err := el.NewClient(
+		el.WithAuthToken(c.APIKey),
 		el.WithBaseURL(strings.TrimRight(c.BaseURL, "/")),
 		el.WithHTTPClient(c.httpClient()),
 		el.WithRetryConfig(c.sdkRetryConfig()),
-	), nil
+	)
+	if err != nil {
+		return nil, wrapSDKError(err, "")
+	}
+	return client, nil
 }
 
 func (c *Client) httpClient() *http.Client {
@@ -174,12 +178,12 @@ func (c *Client) sdkRetryConfig() el.RetryConfig {
 	}
 }
 
-func OpenTranscriptFile(path string) (*el.TranscriptFile, func() error, int64, error) {
+func OpenTranscriptFile(path string) (*el.File, func() error, int64, error) {
 	file, size, err := openAudioFile(path)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	return &el.TranscriptFile{
+	return &el.File{
 		Name:      filepath.Base(path),
 		Reader:    file,
 		SizeBytes: size,

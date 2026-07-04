@@ -556,7 +556,7 @@ func resolveAccountNamespace(ctx context.Context, provider transcription.Provide
 	return jobstore.APIKeyNamespace(apiKey), "api_key_hash", nil
 }
 
-func buildTranscriptRequest(file *sdk.TranscriptFile, flags transcribeFlags, keyterms []string, diarize bool, speakers int, multiChannel bool) sdk.CreateTranscriptRequest {
+func buildTranscriptRequest(file *sdk.File, flags transcribeFlags, keyterms []string, diarize bool, speakers int, multiChannel bool) sdk.CreateTranscriptRequest {
 	req := sdk.CreateTranscriptRequest{
 		File:                  file,
 		ModelID:               flags.model,
@@ -1239,16 +1239,12 @@ func newTranscriptDeleteCommand(ctx context.Context, opts *rootOptions) *cobra.C
 				return err
 			}
 			provider := elclient.NewClient(rt.BaseURL, rt.APIKey)
-			response, err := provider.DeleteTranscriptWithResponse(ctx, args[0])
-			if err != nil {
+			if err := provider.DeleteTranscript(ctx, args[0]); err != nil {
 				return err
 			}
 			data := map[string]any{
 				"transcription_id": args[0],
 				"deleted":          true,
-			}
-			if response != nil && response.Data != nil {
-				data["response"] = response.Data
 			}
 			if opts.json {
 				return output.JSONSuccess(opts.out, data)

@@ -203,8 +203,8 @@ func TestGetDeleteAndRawGET(t *testing.T) {
 	if _, err := client.GetTranscript(context.Background(), "tx_123"); err != nil {
 		t.Fatalf("GetTranscript() error = %v", err)
 	}
-	if _, err := client.DeleteTranscriptWithResponse(context.Background(), "tx_123"); err != nil {
-		t.Fatalf("DeleteTranscriptWithResponse() error = %v", err)
+	if err := client.DeleteTranscript(context.Background(), "tx_123"); err != nil {
+		t.Fatalf("DeleteTranscript() error = %v", err)
 	}
 	if _, err := client.RawGet(context.Background(), "/v1/models?limit=1"); err != nil {
 		t.Fatalf("RawGet() error = %v", err)
@@ -613,7 +613,7 @@ func assertField(t *testing.T, fields map[string][]string, name, want string) {
 	}
 }
 
-func transcriptFileForTest(t *testing.T, path string) *sdk.TranscriptFile {
+func transcriptFileForTest(t *testing.T, path string) *sdk.File {
 	t.Helper()
 	file, closeFile, _, err := OpenTranscriptFile(path)
 	if err != nil {

@@ -13,7 +13,7 @@ type Provider interface {
 	CreateTranscript(ctx context.Context, req el.CreateTranscriptRequest) (*el.Transcript, error)
 	SubmitTranscriptWebhook(ctx context.Context, req el.CreateTranscriptRequest) (*el.TranscriptWebhookResponse, error)
 	GetTranscript(ctx context.Context, id string) (*el.Transcript, error)
-	DeleteTranscriptWithResponse(ctx context.Context, id string) (*el.Response[any], error)
+	DeleteTranscript(ctx context.Context, id string) error
 }
 
 // RawGetter supports provider-specific read-only debugging requests.
