@@ -242,11 +242,17 @@ func newTranscribeCommand(ctx context.Context, opts *rootOptions) *cobra.Command
 	cmd.Flags().BoolVar(&flags.timestamps, "timestamps", false, "include timestamps in Markdown transcript blocks")
 	cmd.Flags().StringVar(&flags.out, "out", "", "Markdown output path")
 	cmd.Flags().StringVar(&flags.rawOut, "raw-out", "", "optional raw ElevenLabs JSON output path")
+	cmd.Flags().BoolVar(&flags.subtitles, "subtitles", false, "write subtitle sidecar files from word timings")
+	cmd.Flags().StringVar(&flags.subtitleFormat, "subtitle-format", subtitleFormatBoth, "subtitle format: srt, vtt, or both")
+	cmd.Flags().StringVar(&flags.subtitleOut, "subtitle-out", "", "write one subtitle file to this path; requires --subtitle-format srt or vtt")
+	cmd.Flags().StringVar(&flags.subtitleOutDir, "subtitle-out-dir", "", "directory for generated subtitle sidecar files")
 	cmd.Flags().BoolVar(&flags.force, "force", false, "overwrite existing output files")
 	cmd.Flags().BoolVar(&flags.webhook, "webhook", false, "submit transcription asynchronously and wait for webhook import")
 	cmd.Flags().StringVar(&flags.webhookID, "webhook-id", "", "specific ElevenLabs webhook ID to use with --webhook")
 	return cmd
 }
+
+const subtitleFormatBoth = "both"
 
 type transcribeFlags struct {
 	model            string
@@ -265,6 +271,10 @@ type transcribeFlags struct {
 	timestamps       bool
 	out              string
 	rawOut           string
+	subtitles        bool
+	subtitleFormat   string
+	subtitleOut      string
+	subtitleOutDir   string
 	force            bool
 	webhook          bool
 	webhookID        string
@@ -322,6 +332,13 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 			return err
 		}
 	}
+	subtitleTargets, err := transcribeSubtitleTargets(flags, input.TitleSourcePath)
+	if err != nil {
+		return err
+	}
+	if err := ensureWritableSubtitleTargets(subtitleTargets, flags.force); err != nil {
+		return err
+	}
 
 	rt, err := config.Resolve(opts.apiKey, opts.baseURL)
 	if err != nil {
@@ -361,7 +378,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 			if err != nil {
 				return err
 			}
-			return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, transcribeOutputMeta{
+			return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, subtitleTargets, transcribeOutputMeta{
 				JobKey:                 jobKey,
 				AccountNamespace:       accountNamespace,
 				AccountNamespaceSource: namespaceSource,
@@ -481,7 +498,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	if err != nil {
 		return err
 	}
-	return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, transcribeOutputMeta{
+	return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, subtitleTargets, transcribeOutputMeta{
 		JobKey:                 jobKey,
 		AccountNamespace:       accountNamespace,
 		AccountNamespaceSource: namespaceSource,
@@ -862,7 +879,7 @@ func transcriptJSON(transcript *sdk.Transcript) ([]byte, error) {
 	return raw, nil
 }
 
-func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath, outPath string, transcript *sdk.Transcript, raw []byte, renderReq jobstore.RenderRequest, meta transcribeOutputMeta) error {
+func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath, outPath string, transcript *sdk.Transcript, raw []byte, renderReq jobstore.RenderRequest, subtitleTargets []subtitleTarget, meta transcribeOutputMeta) error {
 	if !opts.json {
 		if meta.ReusedCache {
 			fmt.Fprintf(opts.errOut, "Reusing cached ElevenLabs transcript from %s\n", meta.CachePath)
@@ -877,6 +894,17 @@ func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath,
 		rawWithNewline := append(append([]byte(nil), raw...), '\n')
 		if err := os.WriteFile(flags.rawOut, rawWithNewline, 0o644); err != nil {
 			return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write raw transcript to %s", flags.rawOut), err)
+		}
+	}
+	var subtitleOutputs []subtitleOutputMeta
+	if len(subtitleTargets) > 0 {
+		if !opts.json {
+			fmt.Fprintln(opts.errOut, "Rendering subtitles...")
+		}
+		var err error
+		subtitleOutputs, err = writeSubtitleFiles(transcript, subtitleTargets, subtitleOptionsFromRenderRequest(renderReq, false), flags.force, nil)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -897,6 +925,9 @@ func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath,
 	if transcript.AudioDurationSecs != nil {
 		data["audio_duration_secs"] = *transcript.AudioDurationSecs
 	}
+	if len(subtitleOutputs) > 0 {
+		data["subtitle_outputs"] = subtitleOutputs
+	}
 	if opts.json {
 		return output.JSONSuccess(opts.out, data)
 	}
@@ -904,6 +935,7 @@ func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath,
 	if flags.rawOut != "" {
 		fmt.Fprintf(opts.out, "Wrote %s\n", flags.rawOut)
 	}
+	writeSubtitleHuman(opts.out, subtitleOutputs)
 	return nil
 }
 
@@ -919,6 +951,185 @@ func markdownOptionsFromRenderRequest(req jobstore.RenderRequest) render.Markdow
 	}
 }
 
+type subtitleTarget struct {
+	Format render.SubtitleFormat
+	Path   string
+}
+
+type subtitleOutputMeta struct {
+	Format            string   `json:"format"`
+	OutputPath        string   `json:"output_path"`
+	CueCount          int      `json:"cue_count"`
+	SpeakerLabels     []string `json:"speaker_labels"`
+	TimeOffsetSeconds *float64 `json:"time_offset_seconds,omitempty"`
+}
+
+func subtitleOptionsFromRenderRequest(req jobstore.RenderRequest, hideSpeakerLabels bool) render.SubtitleOptions {
+	return render.SubtitleOptions{
+		SpeakerNames:      append([]string(nil), req.SpeakerNames...),
+		HideSpeakerLabels: hideSpeakerLabels,
+	}
+}
+
+func transcribeSubtitlesRequested(flags transcribeFlags) bool {
+	return flags.subtitles ||
+		strings.TrimSpace(flags.subtitleOut) != "" ||
+		strings.TrimSpace(flags.subtitleOutDir) != "" ||
+		normalizeSubtitleFormat(flags.subtitleFormat) != subtitleFormatBoth
+}
+
+func transcribeSubtitleTargets(flags transcribeFlags, basePath string) ([]subtitleTarget, error) {
+	if !transcribeSubtitlesRequested(flags) {
+		return nil, nil
+	}
+	return resolveSubtitleTargets(flags.subtitleFormat, flags.subtitleOut, flags.subtitleOutDir, basePath)
+}
+
+func validateSubtitleOutputFlags(format, outPath, outDir string) error {
+	formats, err := parseSubtitleFormats(format)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(outPath) != "" && strings.TrimSpace(outDir) != "" {
+		return apperr.New(apperr.CodeInvalidInput, "subtitle output path and subtitle output directory cannot both be set")
+	}
+	if strings.TrimSpace(outPath) != "" && len(formats) != 1 {
+		return apperr.New(apperr.CodeInvalidInput, "subtitle output path requires a single subtitle format")
+	}
+	return nil
+}
+
+func resolveSubtitleTargets(format, outPath, outDir, basePath string) ([]subtitleTarget, error) {
+	if err := validateSubtitleOutputFlags(format, outPath, outDir); err != nil {
+		return nil, err
+	}
+	formats, err := parseSubtitleFormats(format)
+	if err != nil {
+		return nil, err
+	}
+	outPath = strings.TrimSpace(outPath)
+	outDir = strings.TrimSpace(outDir)
+	if outDir != "" {
+		if err := validateOutputDir(outDir); err != nil {
+			return nil, err
+		}
+	}
+
+	targets := make([]subtitleTarget, 0, len(formats))
+	if outPath != "" {
+		targets = append(targets, subtitleTarget{Format: formats[0], Path: outPath})
+		return targets, nil
+	}
+
+	basePath = strings.TrimSpace(basePath)
+	if basePath == "" {
+		return nil, apperr.New(apperr.CodeInvalidInput, "subtitle output path cannot be inferred")
+	}
+	dir := outDir
+	if dir == "" {
+		dir = filepath.Dir(basePath)
+	}
+	stem := subtitleOutputStem(basePath)
+	for _, format := range formats {
+		targets = append(targets, subtitleTarget{
+			Format: format,
+			Path:   filepath.Join(dir, stem+"."+string(format)),
+		})
+	}
+	return targets, nil
+}
+
+func parseSubtitleFormats(format string) ([]render.SubtitleFormat, error) {
+	switch normalizeSubtitleFormat(format) {
+	case "srt":
+		return []render.SubtitleFormat{render.SubtitleFormatSRT}, nil
+	case "vtt":
+		return []render.SubtitleFormat{render.SubtitleFormatVTT}, nil
+	case subtitleFormatBoth:
+		return []render.SubtitleFormat{render.SubtitleFormatSRT, render.SubtitleFormatVTT}, nil
+	default:
+		return nil, apperr.New(apperr.CodeInvalidInput, "subtitle format must be srt, vtt, or both")
+	}
+}
+
+func normalizeSubtitleFormat(format string) string {
+	format = strings.ToLower(strings.TrimSpace(format))
+	if format == "" {
+		return subtitleFormatBoth
+	}
+	return format
+}
+
+func validateOutputDir(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not inspect subtitle output directory %s", path), err)
+	}
+	if !info.IsDir() {
+		return apperr.New(apperr.CodeInvalidInput, "subtitle output directory must be a directory")
+	}
+	return nil
+}
+
+func subtitleOutputStem(path string) string {
+	base := filepath.Base(path)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	stem = strings.TrimSuffix(stem, ".transcript")
+	if stem == "" || stem == "." {
+		return "subtitles"
+	}
+	return stem
+}
+
+func ensureWritableSubtitleTargets(targets []subtitleTarget, force bool) error {
+	for _, target := range targets {
+		if err := ensureWritableTarget(target.Path, force); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeSubtitleFiles(transcript *sdk.Transcript, targets []subtitleTarget, opts render.SubtitleOptions, force bool, timeOffsetSeconds *float64) ([]subtitleOutputMeta, error) {
+	if err := ensureWritableSubtitleTargets(targets, force); err != nil {
+		return nil, err
+	}
+	outputs := make([]subtitleOutputMeta, 0, len(targets))
+	for _, target := range targets {
+		result, err := render.Subtitle(transcript, target.Format, opts)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(target.Path, []byte(result.Content), 0o644); err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write subtitle file to %s", target.Path), err)
+		}
+		speakerLabels := append([]string(nil), result.SpeakerLabels...)
+		if speakerLabels == nil {
+			speakerLabels = []string{}
+		}
+		var offset *float64
+		if timeOffsetSeconds != nil {
+			value := *timeOffsetSeconds
+			offset = &value
+		}
+		outputs = append(outputs, subtitleOutputMeta{
+			Format:            string(target.Format),
+			OutputPath:        target.Path,
+			CueCount:          len(result.Cues),
+			SpeakerLabels:     speakerLabels,
+			TimeOffsetSeconds: offset,
+		})
+	}
+	return outputs, nil
+}
+
+func writeSubtitleHuman(w io.Writer, outputs []subtitleOutputMeta) {
+	for _, out := range outputs {
+		fmt.Fprintf(w, "Wrote %s\n", out.OutputPath)
+	}
+}
+
 func newTranscriptsCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "transcripts",
@@ -928,6 +1139,7 @@ func newTranscriptsCommand(ctx context.Context, opts *rootOptions) *cobra.Comman
 	cmd.AddCommand(newTranscriptDeleteCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptLocateCommand(opts))
 	cmd.AddCommand(newTranscriptImportWebhookCommand(opts))
+	cmd.AddCommand(newTranscriptSubtitlesCommand(opts))
 	return cmd
 }
 
@@ -1023,10 +1235,80 @@ func newTranscriptDeleteCommand(ctx context.Context, opts *rootOptions) *cobra.C
 	return cmd
 }
 
+func newTranscriptSubtitlesCommand(opts *rootOptions) *cobra.Command {
+	var format string
+	var outPath string
+	var outDir string
+	var jobKey string
+	var force bool
+	var noSpeakerLabels bool
+	cmd := &cobra.Command{
+		Use:   "subtitles <audio-or-transcript-file>",
+		Short: "Render SRT or WebVTT subtitles from a cached transcript",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+				return apperr.New(apperr.CodeInvalidInput, "provide an audio or transcript path")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			entry, err := resolveLocateRecord(args[0], jobKey)
+			if err != nil {
+				return err
+			}
+			transcript, _, err := transcriptFromRaw(entry.Record.RawResponse, entry.Path)
+			if err != nil {
+				return err
+			}
+			basePath := subtitleBasePath(entry.Record, args[0])
+			targets, err := resolveSubtitleTargets(format, outPath, outDir, basePath)
+			if err != nil {
+				return err
+			}
+			renderReq := entry.Record.RenderRequest
+			if renderReq.Model == "" {
+				renderReq.Model = entry.Record.RemoteRequest.Model
+			}
+			subtitleOutputs, err := writeSubtitleFiles(transcript, targets, subtitleOptionsFromRenderRequest(renderReq, noSpeakerLabels), force, nil)
+			if err != nil {
+				return err
+			}
+
+			data := map[string]any{
+				"job_key":          entry.Record.JobKey,
+				"cache_path":       entry.Path,
+				"source_path":      optionalString(entry.Record.SourcePath),
+				"output_path":      optionalString(entry.Record.OutputPath),
+				"raw_output_path":  optionalString(entry.Record.RawOutputPath),
+				"subtitle_outputs": subtitleOutputs,
+			}
+			if opts.json {
+				return output.JSONSuccess(opts.out, data)
+			}
+			writeSubtitleHuman(opts.out, subtitleOutputs)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", subtitleFormatBoth, "subtitle format: srt, vtt, or both")
+	cmd.Flags().StringVar(&outPath, "out", "", "write one subtitle file to this path; requires --format srt or vtt")
+	cmd.Flags().StringVar(&outDir, "out-dir", "", "directory for generated subtitle sidecar files")
+	cmd.Flags().StringVar(&jobKey, "job-key", "", "explicit local job key when path matching is ambiguous")
+	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing subtitle files")
+	cmd.Flags().BoolVar(&noSpeakerLabels, "no-speaker-labels", false, "split on speaker changes without rendering speaker labels")
+	return cmd
+}
+
+func subtitleBasePath(record jobstore.Record, fallback string) string {
+	return firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath, fallback)
+}
+
 func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 	var text string
 	var jobKey string
 	var clipOut string
+	var clipSubtitles bool
+	var clipSubtitleFormat string
+	var clipSubtitleOut string
 	var force bool
 	var limit int
 	cmd := &cobra.Command{
@@ -1061,9 +1343,34 @@ func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 			if len(result.Matches) == 0 {
 				return apperr.New(apperr.CodeNotFound, "could not locate selected text in cached transcript")
 			}
+			clipSubtitleTargets, err := resolveClipSubtitleTargets(clipOut, clipSubtitles, clipSubtitleFormat, clipSubtitleOut)
+			if err != nil {
+				return err
+			}
+			if err := ensureWritableSubtitleTargets(clipSubtitleTargets, force); err != nil {
+				return err
+			}
 			clip, err := writeLocateClip(entry.Record, result.Matches, clipOut, force)
 			if err != nil {
 				return err
+			}
+			var subtitleOutputs []subtitleOutputMeta
+			if len(clipSubtitleTargets) > 0 {
+				match := result.Matches[0]
+				renderReq := entry.Record.RenderRequest
+				if renderReq.Model == "" {
+					renderReq.Model = entry.Record.RemoteRequest.Model
+				}
+				subtitleOpts := subtitleOptionsFromRenderRequest(renderReq, false)
+				start := match.StartSeconds
+				end := match.EndSeconds
+				subtitleOpts.StartSeconds = &start
+				subtitleOpts.EndSeconds = &end
+				subtitleOpts.TimeOffsetSeconds = start
+				subtitleOutputs, err = writeSubtitleFiles(transcript, clipSubtitleTargets, subtitleOpts, force, &start)
+				if err != nil {
+					return err
+				}
 			}
 
 			data := map[string]any{
@@ -1078,16 +1385,22 @@ func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 			if clip != nil {
 				data["clip"] = clip
 			}
+			if len(subtitleOutputs) > 0 {
+				data["subtitle_outputs"] = subtitleOutputs
+			}
 			if opts.json {
 				return output.JSONSuccess(opts.out, data)
 			}
-			writeLocateHuman(opts.out, entry.Record, result.Matches, clip)
+			writeLocateHuman(opts.out, entry.Record, result.Matches, clip, subtitleOutputs)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&text, "text", "", "selected transcript text to locate; use - to read stdin")
 	cmd.Flags().StringVar(&jobKey, "job-key", "", "explicit local job key when path matching is ambiguous")
 	cmd.Flags().StringVar(&clipOut, "clip-out", "", "write the matched audio segment to this path using ffmpeg stream copy")
+	cmd.Flags().BoolVar(&clipSubtitles, "clip-subtitles", false, "write subtitle sidecar files for --clip-out")
+	cmd.Flags().StringVar(&clipSubtitleFormat, "clip-subtitle-format", subtitleFormatBoth, "clip subtitle format: srt, vtt, or both")
+	cmd.Flags().StringVar(&clipSubtitleOut, "clip-subtitle-out", "", "write one clip subtitle file to this path; requires --clip-subtitle-format srt or vtt")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing --clip-out file")
 	cmd.Flags().IntVar(&limit, "limit", locate.DefaultLimit, "maximum number of matches to return")
 	return cmd
@@ -1173,7 +1486,19 @@ func writeLocateClip(record jobstore.Record, matches []locate.Match, clipOut str
 	return &clip, nil
 }
 
-func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *audioclip.Result) {
+func resolveClipSubtitleTargets(clipOut string, clipSubtitles bool, format, outPath string) ([]subtitleTarget, error) {
+	requested := clipSubtitles || strings.TrimSpace(outPath) != "" || normalizeSubtitleFormat(format) != subtitleFormatBoth
+	if !requested {
+		return nil, nil
+	}
+	clipOut = strings.TrimSpace(clipOut)
+	if clipOut == "" {
+		return nil, apperr.New(apperr.CodeInvalidInput, "--clip-subtitles requires --clip-out")
+	}
+	return resolveSubtitleTargets(format, outPath, "", clipOut)
+}
+
+func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *audioclip.Result, subtitleOutputs []subtitleOutputMeta) {
 	audioPath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath)
 	if len(matches) == 1 {
 		match := matches[0]
@@ -1182,6 +1507,7 @@ func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Matc
 		if clip != nil {
 			fmt.Fprintf(w, "Clip: %s\n", clip.OutputPath)
 		}
+		writeSubtitleHuman(w, subtitleOutputs)
 		fmt.Fprintf(w, "Match: %s\n", match.Text)
 		if match.Context != "" {
 			fmt.Fprintf(w, "Context: %s\n", match.Context)
@@ -1197,6 +1523,7 @@ func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Matc
 			fmt.Fprintf(w, "   Context: %s\n", match.Context)
 		}
 	}
+	writeSubtitleHuman(w, subtitleOutputs)
 }
 
 func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
@@ -1382,6 +1709,12 @@ func validateTranscribeFlags(flags transcribeFlags) error {
 	}
 	if flags.webhookID != "" && !flags.webhook {
 		return apperr.New(apperr.CodeInvalidInput, "--webhook-id requires --webhook")
+	}
+	if err := validateSubtitleOutputFlags(flags.subtitleFormat, flags.subtitleOut, flags.subtitleOutDir); err != nil {
+		return err
+	}
+	if transcribeSubtitlesRequested(flags) && flags.webhook {
+		return apperr.New(apperr.CodeInvalidInput, "--subtitles cannot be used with --webhook; import the webhook result and run transcripts subtitles")
 	}
 	return nil
 }

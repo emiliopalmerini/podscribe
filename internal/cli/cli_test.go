@@ -801,6 +801,100 @@ func TestTranscribeReusesCompletedJobCache(t *testing.T) {
 	}
 }
 
+func TestTranscribeWritesSubtitlesAndReusesCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server, postCount := newCacheTestServer(t)
+	defer server.Close()
+
+	firstOut := filepath.Join(dir, "first.md")
+	firstSRT := filepath.Join(dir, "first.srt")
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+		"--out", firstOut,
+		"--subtitles",
+		"--subtitle-format", "srt",
+		"--subtitle-out", firstSRT,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("first Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	srt, err := os.ReadFile(firstSRT)
+	if err != nil {
+		t.Fatalf("read first subtitle: %v", err)
+	}
+	if !strings.Contains(string(srt), "00:00:01,200 --> 00:00:01,800") || !strings.Contains(string(srt), "Hello world.") {
+		t.Fatalf("SRT subtitle missing cue:\n%s", string(srt))
+	}
+
+	var first struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			SubtitleOutputs []struct {
+				Format     string `json:"format"`
+				OutputPath string `json:"output_path"`
+				CueCount   int    `json:"cue_count"`
+			} `json:"subtitle_outputs"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &first); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !first.OK || len(first.Data.SubtitleOutputs) != 1 || first.Data.SubtitleOutputs[0].Format != "srt" || first.Data.SubtitleOutputs[0].OutputPath != firstSRT || first.Data.SubtitleOutputs[0].CueCount != 1 {
+		t.Fatalf("subtitle JSON = %+v", first)
+	}
+
+	secondOut := filepath.Join(dir, "second.md")
+	secondVTT := filepath.Join(dir, "second.vtt")
+	stdout.Reset()
+	stderr.Reset()
+	err = Execute(context.Background(), []string{
+		"--json",
+		"--api-key", "rotated-test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+		"--out", secondOut,
+		"--subtitle-format", "vtt",
+		"--subtitle-out", secondVTT,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("second Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if *postCount != 1 {
+		t.Fatalf("transcribe POST count = %d, want 1", *postCount)
+	}
+	vtt, err := os.ReadFile(secondVTT)
+	if err != nil {
+		t.Fatalf("read second subtitle: %v", err)
+	}
+	if !strings.HasPrefix(string(vtt), "WEBVTT\n\n") || !strings.Contains(string(vtt), "00:00:01.200 --> 00:00:01.800") {
+		t.Fatalf("VTT subtitle missing cue:\n%s", string(vtt))
+	}
+	var second struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			CacheStatus string `json:"cache_status"`
+			ReusedCache bool   `json:"reused_cache"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &second); err != nil {
+		t.Fatalf("second stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !second.OK || second.Data.CacheStatus != "hit" || !second.Data.ReusedCache {
+		t.Fatalf("cache JSON = %+v", second)
+	}
+}
+
 func TestTranscribeSubmittedJobBlocksAutomaticRetry(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ELEVENLABS_API_KEY", "")
@@ -928,6 +1022,97 @@ func TestImportWebhookCompletesJobCache(t *testing.T) {
 	}
 	if *postCount != 1 {
 		t.Fatalf("transcribe POST count = %d, want only webhook submit POST", *postCount)
+	}
+}
+
+func TestTranscriptSubtitlesWritesSRTAndVTTFromCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	outPath := filepath.Join(dir, "episode.transcript.md")
+	start0, end0 := 1.2, 1.4
+	start1, end1 := 1.5, 1.8
+	start2, end2 := 2.5, 2.8
+	raw, err := json.Marshal(map[string]any{
+		"language_code":    "en",
+		"text":             "Hello world. Thanks!",
+		"transcription_id": "tx_subtitles",
+		"words": []map[string]any{
+			{"text": "Hello", "start": start0, "end": end0, "type": "word", "speaker_id": "speaker_0"},
+			{"text": "world.", "start": start1, "end": end1, "type": "word", "speaker_id": "speaker_0"},
+			{"text": "Thanks!", "start": start2, "end": end2, "type": "word", "speaker_id": "speaker_1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal raw transcript: %v", err)
+	}
+	saveLocateRecord(t, jobstore.Record{
+		JobKey:     "subtitle-cache",
+		Status:     jobstore.StatusCompleted,
+		SourcePath: audio,
+		OutputPath: outPath,
+		RenderRequest: jobstore.RenderRequest{
+			SpeakerNames: []string{"Emilio", "Guest"},
+		},
+		RawResponse: raw,
+	})
+
+	subtitleDir := t.TempDir()
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{
+		"--json",
+		"transcripts", "subtitles", audio,
+		"--format", "both",
+		"--out-dir", subtitleDir,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+
+	srtPath := filepath.Join(subtitleDir, "episode.srt")
+	vttPath := filepath.Join(subtitleDir, "episode.vtt")
+	srt, err := os.ReadFile(srtPath)
+	if err != nil {
+		t.Fatalf("read SRT: %v", err)
+	}
+	if !strings.Contains(string(srt), "Emilio: Hello world.") || !strings.Contains(string(srt), "Guest: Thanks!") {
+		t.Fatalf("SRT missing speaker labels:\n%s", string(srt))
+	}
+	vtt, err := os.ReadFile(vttPath)
+	if err != nil {
+		t.Fatalf("read VTT: %v", err)
+	}
+	if !strings.HasPrefix(string(vtt), "WEBVTT\n\n") || !strings.Contains(string(vtt), "Emilio: Hello world.") {
+		t.Fatalf("VTT missing expected content:\n%s", string(vtt))
+	}
+
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			JobKey          string `json:"job_key"`
+			SubtitleOutputs []struct {
+				Format        string   `json:"format"`
+				OutputPath    string   `json:"output_path"`
+				CueCount      int      `json:"cue_count"`
+				SpeakerLabels []string `json:"speaker_labels"`
+			} `json:"subtitle_outputs"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.JobKey != "subtitle-cache" || len(env.Data.SubtitleOutputs) != 2 {
+		t.Fatalf("subtitle JSON = %+v", env)
+	}
+	if env.Data.SubtitleOutputs[0].Format != "srt" || env.Data.SubtitleOutputs[0].OutputPath != srtPath || env.Data.SubtitleOutputs[0].CueCount != 2 {
+		t.Fatalf("first subtitle output = %+v", env.Data.SubtitleOutputs[0])
+	}
+	if strings.Join(env.Data.SubtitleOutputs[0].SpeakerLabels, "|") != "Emilio|Guest" {
+		t.Fatalf("speaker labels = %#v", env.Data.SubtitleOutputs[0].SpeakerLabels)
 	}
 }
 
@@ -1163,6 +1348,82 @@ func TestTranscriptLocateWritesClipOut(t *testing.T) {
 	}
 	if env.Data.Clip.StartSeconds != 1.2 || env.Data.Clip.EndSeconds != 1.8 || !env.Data.Clip.StreamCopy {
 		t.Fatalf("clip metadata = %+v", env.Data.Clip)
+	}
+}
+
+func TestTranscriptLocateWritesClipSubtitles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	installFakeFFmpegForCLITest(t, dir)
+	audio := filepath.Join(dir, "episode.mp3")
+	clipOut := filepath.Join(dir, "clip.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	saveLocateRecord(t, jobstore.Record{
+		JobKey:     "locate-clip-subtitles",
+		Status:     jobstore.StatusCompleted,
+		SourcePath: audio,
+		RawResponse: json.RawMessage(`{
+			"language_code":"en",
+			"text":"Before Hello world after.",
+			"words":[
+				{"text":"Before","start":1.0,"end":1.1,"type":"word"},
+				{"text":"Hello","start":1.2,"end":1.4,"type":"word"},
+				{"text":"world.","start":1.5,"end":1.8,"type":"word"},
+				{"text":"after.","start":2.0,"end":2.2,"type":"word"}
+			],
+			"transcription_id":"tx_locate"
+		}`),
+	})
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"transcripts", "locate", audio,
+		"--text", "Hello world",
+		"--clip-out", clipOut,
+		"--clip-subtitles",
+		"--clip-subtitle-format", "srt",
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	subtitlePath := filepath.Join(dir, "clip.srt")
+	subtitle, err := os.ReadFile(subtitlePath)
+	if err != nil {
+		t.Fatalf("read clip subtitle: %v", err)
+	}
+	want := "1\n00:00:00,000 --> 00:00:00,600\nHello world.\n\n"
+	if string(subtitle) != want {
+		t.Fatalf("clip subtitle = %q, want %q", string(subtitle), want)
+	}
+
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			SubtitleOutputs []struct {
+				Format            string   `json:"format"`
+				OutputPath        string   `json:"output_path"`
+				CueCount          int      `json:"cue_count"`
+				SpeakerLabels     []string `json:"speaker_labels"`
+				TimeOffsetSeconds float64  `json:"time_offset_seconds"`
+			} `json:"subtitle_outputs"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || len(env.Data.SubtitleOutputs) != 1 {
+		t.Fatalf("locate JSON = %+v, want one subtitle output", env)
+	}
+	output := env.Data.SubtitleOutputs[0]
+	if output.Format != "srt" || output.OutputPath != subtitlePath || output.CueCount != 1 || output.TimeOffsetSeconds != 1.2 {
+		t.Fatalf("subtitle output = %+v", output)
+	}
+	if len(output.SpeakerLabels) != 0 {
+		t.Fatalf("speaker labels = %#v, want empty", output.SpeakerLabels)
 	}
 }
 

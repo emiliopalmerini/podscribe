@@ -54,7 +54,7 @@ By default, `podscribe` writes `episode.transcript.md` next to the audio file an
 
 Human-readable runs print upload progress to stderr, then keep reporting that the command is waiting for the ElevenLabs transcript response if server-side processing takes a while.
 
-Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical audio, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, and `--speaker-name` can re-render from the cached raw transcript without a new ElevenLabs request. Pass `--force` to bypass the cache and submit a new request.
+Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical audio, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, `--subtitles`, subtitle output flags, and `--speaker-name` can re-render from the cached raw transcript without a new ElevenLabs request. Pass `--force` to bypass the cache and submit a new request.
 
 Pass `--timestamps` to prefix transcript blocks with `[hh:mm:ss]` timestamps.
 
@@ -117,6 +117,28 @@ Save the raw ElevenLabs JSON alongside the Markdown:
 podscribe transcribe episode.mp3 --raw-out episode.elevenlabs.json
 ```
 
+Write uploadable subtitle sidecars for videos, shorts, or podcast platforms:
+
+```bash
+podscribe transcribe episode.mp3 --subtitles
+podscribe transcribe episode.mp3 \
+  --subtitles \
+  --subtitle-format srt \
+  --subtitle-out episode.srt
+```
+
+Subtitle rendering is local and uses cached word timings. The default writes both `episode.srt` and `episode.vtt`, splits cues on speaker changes, and includes speaker labels when speaker or channel labels are available. Re-render subtitles from a completed job without retranscribing:
+
+```bash
+podscribe transcripts subtitles episode.mp3 --format both
+podscribe transcripts subtitles episode.transcript.md \
+  --format vtt \
+  --out episode.vtt \
+  --no-speaker-labels
+```
+
+`--subtitles` is not available with `--webhook`; import the webhook payload first, then run `podscribe transcripts subtitles`.
+
 Submit asynchronously to a configured ElevenLabs speech-to-text webhook:
 
 ```bash
@@ -144,10 +166,14 @@ Locate selected transcript text in the cached word timings:
 podscribe transcripts locate episode.transcript.md --text "Welcome back"
 cat selected.txt | podscribe transcripts locate episode.mp3 --text -
 podscribe transcripts locate episode.mp3 --text "Welcome back" --clip-out welcome.mp3
+podscribe transcripts locate episode.mp3 \
+  --text "Welcome back" \
+  --clip-out welcome.mp3 \
+  --clip-subtitles
 ```
 
 The lookup is local and uses completed jobs in `~/.podscribe/jobs/v1`; pass `--job-key` if a path matches more than one cached job.
-`--clip-out` writes a single matched audio segment with `ffmpeg -c copy`; install `ffmpeg` and pass `--limit 1` or narrow the selected text if the lookup returns multiple matches. Existing clip files are not overwritten unless `--force` is set.
+`--clip-out` writes a single matched audio segment with `ffmpeg -c copy`; install `ffmpeg` and pass `--limit 1` or narrow the selected text if the lookup returns multiple matches. `--clip-subtitles` writes sidecars such as `welcome.srt` and `welcome.vtt` with timestamps rebased to the start of the clip. Existing clip and subtitle files are not overwritten unless `--force` is set.
 
 Run a read-only raw API request:
 
