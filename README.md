@@ -1,6 +1,6 @@
 # podscribe
 
-`podscribe` is a small Go CLI for transcribing podcast audio with the ElevenLabs Speech to Text API.
+`podscribe` is a small Go CLI for transcribing podcast audio or video with the ElevenLabs Speech to Text API.
 
 ## Install
 
@@ -44,17 +44,20 @@ podscribe init --api-key ...
 
 ## Usage
 
-Transcribe a local audio file:
+Transcribe a local audio or video file:
 
 ```bash
 podscribe transcribe episode.mp3
+podscribe transcribe episode.mp4
 ```
 
-By default, `podscribe` writes `episode.transcript.md` next to the audio file and refuses to overwrite existing files unless `--force` is set.
+By default, `podscribe` writes `episode.transcript.md` next to the source file and refuses to overwrite existing files unless `--force` is set.
+
+For common video extensions such as `.mp4`, `.mov`, `.mkv`, and `.webm`, `podscribe` extracts the first audio stream to a temporary `.m4a` and uploads only that audio to ElevenLabs. It first tries `ffmpeg` stream copy to avoid re-encoding, then falls back to AAC if the source audio cannot be copied into `.m4a`. The transcript metadata, cache record, subtitles, and locate lookups still use the original video path.
 
 Human-readable runs print upload progress to stderr, then keep reporting that the command is waiting for the ElevenLabs transcript response if server-side processing takes a while.
 
-Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical audio, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, `--subtitles`, subtitle output flags, and `--speaker-name` can re-render from the cached raw transcript without a new ElevenLabs request. Pass `--force` to bypass the cache and submit a new request.
+Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical source media, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, `--subtitles`, subtitle output flags, and `--speaker-name` can re-render from the cached raw transcript without a new ElevenLabs request. Pass `--force` to bypass the cache and submit a new request.
 
 Pass `--timestamps` to prefix transcript blocks with `[hh:mm:ss]` timestamps.
 
@@ -203,7 +206,7 @@ Error:
   "ok": false,
   "error": {
     "code": "invalid_input",
-    "message": "provide exactly one audio file"
+    "message": "provide exactly one audio or video file"
   }
 }
 ```
@@ -253,7 +256,7 @@ make check
 
 `make check` formats Go files, runs `go vet`, and runs the full test suite. `nix flake check` validates the Nix package/check output.
 
-No live ElevenLabs calls run in CI. Use `podscribe doctor` and a small local audio file for manual smoke testing.
+No live ElevenLabs calls run in CI. Use `podscribe doctor` and a small local audio or video file for manual smoke testing.
 
 ## Contributing
 

@@ -17,6 +17,7 @@ import (
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
 	"github.com/emiliopalmerini/podscribe/internal/audioclip"
+	"github.com/emiliopalmerini/podscribe/internal/audioextract"
 	"github.com/emiliopalmerini/podscribe/internal/audiomerge"
 	"github.com/emiliopalmerini/podscribe/internal/config"
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
@@ -204,8 +205,8 @@ func printDoctor(w io.Writer, data map[string]any) {
 func newTranscribeCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	var flags transcribeFlags
 	cmd := &cobra.Command{
-		Use:   "transcribe <audio-file>|--track <name=audio-file>",
-		Short: "Transcribe local podcast audio",
+		Use:   "transcribe <audio-or-video-file>|--track <name=audio-file>",
+		Short: "Transcribe local podcast audio or video",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(flags.tracks) > 0 {
 				if len(args) != 0 {
@@ -214,7 +215,7 @@ func newTranscribeCommand(ctx context.Context, opts *rootOptions) *cobra.Command
 				return nil
 			}
 			if len(args) != 1 {
-				return apperr.New(apperr.CodeInvalidInput, "provide exactly one audio file")
+				return apperr.New(apperr.CodeInvalidInput, "provide exactly one audio or video file")
 			}
 			return nil
 		},
@@ -289,6 +290,7 @@ type transcribeInput struct {
 	UploadPath        string
 	UploadSize        int64
 	AudioHash         string
+	Video             bool
 	MultiChannel      bool
 	TrackMixdown      bool
 	Tracks            []audiomerge.Track
@@ -429,6 +431,29 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 			} else {
 				fmt.Fprintf(opts.errOut, "Merged %d tracks into %s (%s).\n", len(input.Tracks), uploadPath, formatBytes(audioSize))
 			}
+		}
+	} else if input.Video {
+		if !opts.json {
+			fmt.Fprintf(opts.errOut, "Extracting audio from video %s...\n", input.SourcePath)
+		}
+		tempPath, err := audioextract.TempOutputPath()
+		if err != nil {
+			return err
+		}
+		extractResult, err := audioextract.Extract(ctx, audioextract.Request{SourcePath: input.SourcePath, OutputPath: tempPath})
+		if err != nil {
+			_ = os.Remove(tempPath)
+			return err
+		}
+		defer os.Remove(tempPath)
+		uploadPath = extractResult.Path
+		audioSize = extractResult.Size
+		if !opts.json {
+			mode := "Copied"
+			if extractResult.Transcoded {
+				mode = "Transcoded"
+			}
+			fmt.Fprintf(opts.errOut, "%s video audio into %s (%s).\n", mode, uploadPath, formatBytes(audioSize))
 		}
 	}
 
@@ -579,6 +604,7 @@ func resolveTranscribeInput(flags transcribeFlags, audioPath string) (transcribe
 			UploadPath:        audioPath,
 			UploadSize:        audioSize,
 			AudioHash:         audioHash,
+			Video:             isVideoPath(audioPath),
 			SpeakerNames:      speakerNames,
 		}, nil
 	}
@@ -1670,12 +1696,21 @@ func newRequestCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 func validateAudioPath(path string) (int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read audio file %s", path), err)
+		return 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read audio or video file %s", path), err)
 	}
 	if info.IsDir() {
-		return 0, apperr.New(apperr.CodeInvalidInput, "audio path must be a file")
+		return 0, apperr.New(apperr.CodeInvalidInput, "audio or video path must be a file")
 	}
 	return info.Size(), nil
+}
+
+func isVideoPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateTranscribeFlags(flags transcribeFlags) error {

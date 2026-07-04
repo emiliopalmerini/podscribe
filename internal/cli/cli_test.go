@@ -447,6 +447,182 @@ func TestTranscribeSpeakerNamesFileAndFlagsAppendInOrder(t *testing.T) {
 	}
 }
 
+func TestTranscribeVideoExtractsAudioBeforeUpload(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "ffmpeg-args.txt")
+	installFakeVideoAudioExtractor(t, dir, argsPath, "extracted audio")
+	video := filepath.Join(dir, "episode.mp4")
+	if err := os.WriteFile(video, []byte("video bytes"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+
+	var uploaded string
+	var uploadedFilename string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/user" {
+			_, _ = w.Write([]byte(`{"user_id":"user_test","seat_type":"workspace_admin","created_at":1}`))
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/speech-to-text" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		reader, err := r.MultipartReader()
+		if err != nil {
+			t.Fatalf("MultipartReader() error = %v", err)
+		}
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextPart() error = %v", err)
+			}
+			b, err := io.ReadAll(part)
+			if err != nil {
+				t.Fatalf("read multipart part: %v", err)
+			}
+			if part.FormName() == "file" {
+				uploaded = string(b)
+				uploadedFilename = part.FileName()
+			}
+		}
+		_, _ = w.Write([]byte(`{"language_code":"en","text":"Hello video.","words":[{"text":"Hello","start":1.2,"end":1.4,"type":"word"},{"text":"video.","start":1.5,"end":1.8,"type":"word"}],"transcription_id":"tx_video"}`))
+	}))
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", video,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+	if uploaded != "extracted audio" {
+		t.Fatalf("uploaded file content = %q, want extracted audio", uploaded)
+	}
+	if filepath.Ext(uploadedFilename) != ".m4a" {
+		t.Fatalf("uploaded filename = %q, want .m4a", uploadedFilename)
+	}
+
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			OutputPath string `json:"output_path"`
+			SourceFile string `json:"source_file"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.SourceFile != video || env.Data.OutputPath != defaultTranscriptPath(video) {
+		t.Fatalf("video transcribe JSON = %+v", env)
+	}
+	md, err := os.ReadFile(defaultTranscriptPath(video))
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
+	}
+	if !strings.Contains(string(md), `source_file: "episode.mp4"`) || !strings.Contains(string(md), "Hello video.") {
+		t.Fatalf("video transcript missing source or text:\n%s", string(md))
+	}
+
+	argsBytes, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatalf("read ffmpeg args: %v", err)
+	}
+	args := string(argsBytes)
+	for _, want := range []string{
+		"-i\n" + video,
+		"-map\n0:a:0",
+		"-c:a\ncopy",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("ffmpeg args missing %q\n%s", want, args)
+		}
+	}
+
+	entries, err := jobstore.List()
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(entries) != 1 || entries[0].Record.SourcePath != video {
+		t.Fatalf("job entries = %+v, want original video source path", entries)
+	}
+}
+
+func TestTranscribeVideoCacheHitSkipsExtraction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "ffmpeg-args.txt")
+	installFakeVideoAudioExtractor(t, dir, argsPath, "extracted audio")
+	video := filepath.Join(dir, "episode.mov")
+	if err := os.WriteFile(video, []byte("video bytes"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+	server, postCount := newCacheTestServer(t)
+	defer server.Close()
+
+	firstOut := filepath.Join(dir, "first.md")
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", video,
+		"--out", firstOut,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("first Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	secondOut := filepath.Join(dir, "second.md")
+	stdout.Reset()
+	stderr.Reset()
+	err = Execute(context.Background(), []string{
+		"--json",
+		"--api-key", "rotated-test-key",
+		"--base-url", server.URL,
+		"transcribe", video,
+		"--out", secondOut,
+		"--timestamps",
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("second Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if *postCount != 1 {
+		t.Fatalf("transcribe POST count = %d, want 1", *postCount)
+	}
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			CacheStatus string `json:"cache_status"`
+			ReusedCache bool   `json:"reused_cache"`
+			SourceFile  string `json:"source_file"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.CacheStatus != "hit" || !env.Data.ReusedCache || env.Data.SourceFile != video {
+		t.Fatalf("cache JSON = %+v", env)
+	}
+	if _, err := os.Stat(secondOut); err != nil {
+		t.Fatalf("cached transcript was not written: %v", err)
+	}
+}
+
 func TestTranscribeTracksMergesAndUploadsMultichannelAudio(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ELEVENLABS_API_KEY", "")
@@ -1612,6 +1788,24 @@ for arg do
 done
 printf 'merged audio' > "$last"
 `, argsPath, argsPath)
+	if err := os.WriteFile(ffmpeg, []byte(ffmpegScript), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+func installFakeVideoAudioExtractor(t *testing.T, dir, argsPath, content string) {
+	t.Helper()
+	ffmpeg := filepath.Join(dir, "ffmpeg")
+	ffmpegScript := fmt.Sprintf(`#!/bin/sh
+: > %q
+last=
+for arg do
+  printf '%%s\n' "$arg" >> %q
+  last="$arg"
+done
+printf %%s %q > "$last"
+`, argsPath, argsPath, content)
 	if err := os.WriteFile(ffmpeg, []byte(ffmpegScript), 0o755); err != nil {
 		t.Fatalf("write fake ffmpeg: %v", err)
 	}
