@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`podscribe` is a Go CLI for transcribing podcast audio with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and file output, `internal/config` for auth and local config, `internal/elevenlabs` for API requests and response types, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown transcript output, and `internal/output` for JSON envelopes. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
+`podscribe` is a Go CLI for transcribing podcast audio and video with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and file output, `internal/config` for auth and local config, `internal/elevenlabs` for API requests and response types, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown and subtitle output, `internal/output` for JSON envelopes, `internal/audioextract` for video audio extraction, `internal/audiomerge` for track merging or mixdown, `internal/audioclip` and `internal/locate` for transcript lookup and clip export, and `internal/transcription` for provider interfaces. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
 
 ## Build, Test, and Development Commands
 
@@ -13,7 +13,8 @@
 - `make fmt`: applies `gofmt` to all non-vendor Go files.
 - `make check`: runs formatting, vetting, and tests.
 - `nix flake check`: validates the Nix package/check output.
-- `goreleaser release --snapshot --clean`: checks release packaging locally.
+- `nix develop -c goreleaser check`: validates the release configuration with pinned tooling.
+- `nix develop -c goreleaser release --snapshot --clean`: checks release packaging locally.
 
 ## Coding Style & Naming Conventions
 

@@ -1,6 +1,6 @@
 # podscribe
 
-`podscribe` is a small Go CLI for transcribing podcast audio or video with the ElevenLabs Speech to Text API.
+`podscribe` is a small Go CLI for transcribing podcast audio, video, and multitrack recordings with the ElevenLabs Speech to Text API.
 
 ## Install
 
@@ -271,8 +271,10 @@ podscribe is released under the [MIT License](LICENSE).
 Releases are tag-driven. To publish a release:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git status --short --branch
+git tag v0.4.0
+git push origin main
+git push origin v0.4.0
 ```
 
 The release workflow runs tests, `go vet`, builds cross-platform archives with GoReleaser, stamps the CLI version from the tag, and publishes SHA-256 checksums.
@@ -280,7 +282,7 @@ The release workflow runs tests, `go vet`, builds cross-platform archives with G
 Before pushing a tag, validate release packaging locally:
 
 ```bash
-goreleaser check
-goreleaser release --snapshot --clean
+nix develop -c goreleaser check
+nix develop -c goreleaser release --snapshot --clean
 nix flake check
 ```
