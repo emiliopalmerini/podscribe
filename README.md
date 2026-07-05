@@ -169,6 +169,7 @@ Locate selected transcript text in the cached word timings:
 podscribe transcripts locate episode.transcript.md --text "Welcome back"
 cat selected.txt | podscribe transcripts locate episode.mp3 --text -
 podscribe transcripts locate episode.mp3 --text "Welcome back" --clip-out welcome.mp3
+podscribe transcripts locate episode.mp4 --text "Welcome back" --clip-out welcome.mp4
 podscribe transcripts locate episode.mp3 \
   --text "Welcome back" \
   --clip-out welcome.mp3 \
@@ -176,7 +177,7 @@ podscribe transcripts locate episode.mp3 \
 ```
 
 The lookup is local and uses completed jobs in `~/.podscribe/jobs/v1`; pass `--job-key` if a path matches more than one cached job.
-`--clip-out` writes a single matched audio segment with `ffmpeg -c copy`; install `ffmpeg` and pass `--limit 1` or narrow the selected text if the lookup returns multiple matches. `--clip-subtitles` writes sidecars such as `welcome.srt` and `welcome.vtt` with timestamps rebased to the start of the clip. Existing clip and subtitle files are not overwritten unless `--force` is set.
+`--clip-out` writes one matched segment with `ffmpeg`; install `ffmpeg` and pass `--limit 1` or narrow the selected text if the lookup returns multiple matches. Audio outputs such as `.mp3` use stream copy. Video sources clipped to common video outputs such as `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.wmv`, `.flv`, `.mpg`, `.mpeg`, or `.3gp` are re-encoded for accurate cuts. `--clip-subtitles` writes sidecars such as `welcome.srt` and `welcome.vtt` with timestamps rebased to the start of the clip. Existing clip and subtitle files are not overwritten unless `--force` is set.
 
 Run a read-only raw API request:
 

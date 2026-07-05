@@ -16,13 +16,13 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
-	"github.com/emiliopalmerini/podscribe/internal/audioclip"
 	"github.com/emiliopalmerini/podscribe/internal/audioextract"
 	"github.com/emiliopalmerini/podscribe/internal/audiomerge"
 	"github.com/emiliopalmerini/podscribe/internal/config"
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 	"github.com/emiliopalmerini/podscribe/internal/locate"
+	"github.com/emiliopalmerini/podscribe/internal/mediaclip"
 	"github.com/emiliopalmerini/podscribe/internal/output"
 	"github.com/emiliopalmerini/podscribe/internal/render"
 	"github.com/emiliopalmerini/podscribe/internal/transcription"
@@ -1163,7 +1163,7 @@ func newTranscriptsCommand(ctx context.Context, opts *rootOptions) *cobra.Comman
 	}
 	cmd.AddCommand(newTranscriptGetCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptDeleteCommand(ctx, opts))
-	cmd.AddCommand(newTranscriptLocateCommand(opts))
+	cmd.AddCommand(newTranscriptLocateCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptImportWebhookCommand(opts))
 	cmd.AddCommand(newTranscriptSubtitlesCommand(opts))
 	return cmd
@@ -1324,7 +1324,7 @@ func subtitleBasePath(record jobstore.Record, fallback string) string {
 	return firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath, fallback)
 }
 
-func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
+func newTranscriptLocateCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	var text string
 	var jobKey string
 	var clipOut string
@@ -1335,7 +1335,7 @@ func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 	var limit int
 	cmd := &cobra.Command{
 		Use:   "locate <audio-or-transcript-file>",
-		Short: "Find the audio timestamp for selected transcript text",
+		Short: "Find the media timestamp for selected transcript text",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
 				return apperr.New(apperr.CodeInvalidInput, "provide an audio or transcript path")
@@ -1372,7 +1372,7 @@ func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 			if err := ensureWritableSubtitleTargets(clipSubtitleTargets, force); err != nil {
 				return err
 			}
-			clip, err := writeLocateClip(entry.Record, result.Matches, clipOut, force)
+			clip, err := writeLocateClip(ctx, entry.Record, result.Matches, clipOut, force)
 			if err != nil {
 				return err
 			}
@@ -1419,7 +1419,7 @@ func newTranscriptLocateCommand(opts *rootOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&text, "text", "", "selected transcript text to locate; use - to read stdin")
 	cmd.Flags().StringVar(&jobKey, "job-key", "", "explicit local job key when path matching is ambiguous")
-	cmd.Flags().StringVar(&clipOut, "clip-out", "", "write the matched audio segment to this path using ffmpeg stream copy")
+	cmd.Flags().StringVar(&clipOut, "clip-out", "", "write the matched media segment to this path using ffmpeg")
 	cmd.Flags().BoolVar(&clipSubtitles, "clip-subtitles", false, "write subtitle sidecar files for --clip-out")
 	cmd.Flags().StringVar(&clipSubtitleFormat, "clip-subtitle-format", subtitleFormatBoth, "clip subtitle format: srt, vtt, or both")
 	cmd.Flags().StringVar(&clipSubtitleOut, "clip-subtitle-out", "", "write one clip subtitle file to this path; requires --clip-subtitle-format srt or vtt")
@@ -1483,7 +1483,7 @@ func resolveLocateRecord(path, jobKey string) (jobstore.Entry, error) {
 	return matches[0], nil
 }
 
-func writeLocateClip(record jobstore.Record, matches []locate.Match, clipOut string, force bool) (*audioclip.Result, error) {
+func writeLocateClip(ctx context.Context, record jobstore.Record, matches []locate.Match, clipOut string, force bool) (*mediaclip.Result, error) {
 	clipOut = strings.TrimSpace(clipOut)
 	if clipOut == "" {
 		return nil, nil
@@ -1492,10 +1492,10 @@ func writeLocateClip(record jobstore.Record, matches []locate.Match, clipOut str
 		return nil, apperr.New(apperr.CodeInvalidInput, "--clip-out requires exactly one located match; narrow the selection or pass --limit 1")
 	}
 	if strings.TrimSpace(record.SourcePath) == "" {
-		return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include a source audio path; cannot use --clip-out", record.JobKey))
+		return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include a source media path; cannot use --clip-out", record.JobKey))
 	}
 	match := matches[0]
-	clip, err := audioclip.Copy(audioclip.Request{
+	clip, err := mediaclip.Clip(ctx, mediaclip.Request{
 		SourcePath:   record.SourcePath,
 		OutputPath:   clipOut,
 		StartSeconds: match.StartSeconds,
@@ -1520,12 +1520,16 @@ func resolveClipSubtitleTargets(clipOut string, clipSubtitles bool, format, outP
 	return resolveSubtitleTargets(format, outPath, "", clipOut)
 }
 
-func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *audioclip.Result, subtitleOutputs []subtitleOutputMeta) {
-	audioPath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath)
+func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *mediaclip.Result, subtitleOutputs []subtitleOutputMeta) {
+	sourcePath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath)
+	sourceLabel := "Audio"
+	if mediaclip.IsVideoPath(sourcePath) {
+		sourceLabel = "Video"
+	}
 	if len(matches) == 1 {
 		match := matches[0]
 		fmt.Fprintf(w, "Timestamp: %s (%.3fs)\n", match.Timestamp, match.StartSeconds)
-		fmt.Fprintf(w, "Audio: %s\n", audioPath)
+		fmt.Fprintf(w, "%s: %s\n", sourceLabel, sourcePath)
 		if clip != nil {
 			fmt.Fprintf(w, "Clip: %s\n", clip.OutputPath)
 		}
@@ -1537,7 +1541,7 @@ func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Matc
 		return
 	}
 
-	fmt.Fprintf(w, "Audio: %s\n", audioPath)
+	fmt.Fprintf(w, "%s: %s\n", sourceLabel, sourcePath)
 	fmt.Fprintf(w, "Matches: %d\n", len(matches))
 	for i, match := range matches {
 		fmt.Fprintf(w, "%d. %s (%.3fs) %s\n", i+1, match.Timestamp, match.StartSeconds, match.Text)
@@ -1701,12 +1705,7 @@ func validateAudioPath(path string) (int64, error) {
 }
 
 func isVideoPath(path string) bool {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp":
-		return true
-	default:
-		return false
-	}
+	return mediaclip.IsVideoPath(path)
 }
 
 func validateTranscribeFlags(flags transcribeFlags) error {

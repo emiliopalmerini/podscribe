@@ -9,7 +9,7 @@
 - `internal/jobstore` owns local resume/idempotency records, audio/request hashing, and atomic cache writes.
 - `internal/audioextract` owns `ffmpeg`-backed video-to-audio extraction for upload optimization.
 - `internal/audiomerge` owns `ffprobe` duration inspection and `ffmpeg`-backed speaker-track multichannel merging or mixdown.
-- `internal/audioclip` owns `ffmpeg`-backed local audio segment extraction.
+- `internal/mediaclip` owns `ffmpeg`-backed local audio and video segment extraction.
 - `internal/locate` maps selected transcript fragments back to cached word-level timings.
 - `internal/render` turns ElevenLabs word timing into editable Markdown transcript blocks and SRT/WebVTT subtitle cues.
 - `internal/output` owns the JSON envelope and secret redaction policy.
@@ -22,4 +22,4 @@ Speaker-track transcription is a pre-upload transform. The CLI hashes the ordere
 
 Resume and idempotency are client-side. Before a transcription upload, the CLI resolves the ElevenLabs `user_id`, hashes the source media and remote request options, and looks up `~/.podscribe/jobs/v1/<job-key>.json`. Completed jobs are rendered from cached raw JSON. Local Markdown, raw JSON, and subtitle output choices stay out of the remote request hash. Pending or submitted jobs block automatic resubmission unless `--force` is set, because ElevenLabs does not expose historical partial batch transcripts and a previous upload may already have been accepted.
 
-Transcript locate is local-only. It searches cached word timings, optional `--clip-out` extraction shells out to `ffmpeg` with stream copy instead of decoding or re-encoding audio in Go, and optional clip subtitles are rendered from the same cached word range with timestamps rebased to the clip start.
+Transcript locate is local-only. It searches cached word timings, optional `--clip-out` extraction shells out to `ffmpeg`, and optional clip subtitles are rendered from the same cached word range with timestamps rebased to the clip start. Audio clip outputs use stream copy. Video clip outputs are inferred from common video file extensions and are re-encoded with container-appropriate codecs for accurate cuts.

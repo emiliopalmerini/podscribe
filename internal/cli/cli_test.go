@@ -1509,7 +1509,9 @@ func TestTranscriptLocateWritesClipOut(t *testing.T) {
 				StartSeconds    float64 `json:"start_seconds"`
 				EndSeconds      float64 `json:"end_seconds"`
 				DurationSeconds float64 `json:"duration_seconds"`
+				MediaType       string  `json:"media_type"`
 				StreamCopy      bool    `json:"stream_copy"`
+				Transcoded      bool    `json:"transcoded"`
 			} `json:"clip"`
 		} `json:"data"`
 	}
@@ -1522,8 +1524,148 @@ func TestTranscriptLocateWritesClipOut(t *testing.T) {
 	if env.Data.Clip.SourcePath != audio || env.Data.Clip.OutputPath != clipOut {
 		t.Fatalf("clip paths = %+v, want source/output paths", env.Data.Clip)
 	}
-	if env.Data.Clip.StartSeconds != 1.2 || env.Data.Clip.EndSeconds != 1.8 || !env.Data.Clip.StreamCopy {
+	if env.Data.Clip.StartSeconds != 1.2 || env.Data.Clip.EndSeconds != 1.8 || env.Data.Clip.MediaType != "audio" || !env.Data.Clip.StreamCopy || env.Data.Clip.Transcoded {
 		t.Fatalf("clip metadata = %+v", env.Data.Clip)
+	}
+}
+
+func TestTranscriptLocateWritesVideoClipOut(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "ffmpeg-args.txt")
+	installFakeFFmpegRecorderForCLITest(t, dir, argsPath, "video clip")
+	video := filepath.Join(dir, "episode.mp4")
+	clipOut := filepath.Join(dir, "clip.mp4")
+	if err := os.WriteFile(video, []byte("fake video"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+	saveLocateRecord(t, jobstore.Record{
+		JobKey:     "locate-video-clip",
+		Status:     jobstore.StatusCompleted,
+		SourcePath: video,
+		RawResponse: json.RawMessage(`{
+			"language_code":"en",
+			"text":"Hello video.",
+			"words":[
+				{"text":"Hello","start":1.2,"end":1.4,"type":"word"},
+				{"text":"video.","start":1.5,"end":1.8,"type":"word"}
+			],
+			"transcription_id":"tx_locate"
+		}`),
+	})
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"transcripts", "locate", video,
+		"--text", "Hello video",
+		"--clip-out", clipOut,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if b, err := os.ReadFile(clipOut); err != nil || string(b) != "video clip" {
+		t.Fatalf("clip content = %q, err=%v", string(b), err)
+	}
+
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Clip *struct {
+				SourcePath string `json:"source_path"`
+				OutputPath string `json:"output_path"`
+				MediaType  string `json:"media_type"`
+				StreamCopy bool   `json:"stream_copy"`
+				Transcoded bool   `json:"transcoded"`
+			} `json:"clip"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.Clip == nil {
+		t.Fatalf("locate JSON = %+v, want video clip metadata", env)
+	}
+	if env.Data.Clip.SourcePath != video || env.Data.Clip.OutputPath != clipOut || env.Data.Clip.MediaType != "video" || env.Data.Clip.StreamCopy || !env.Data.Clip.Transcoded {
+		t.Fatalf("clip metadata = %+v, want video transcode", env.Data.Clip)
+	}
+
+	args := "\n" + mustReadString(t, argsPath)
+	for _, want := range []string{
+		"\n-map\n0:v:0\n",
+		"\n-map\n0:a:0?\n",
+		"\n-c:v\nlibx264\n",
+		"\n-c:a\naac\n",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("ffmpeg args = %q, want %q", args, want)
+		}
+	}
+}
+
+func TestTranscriptLocateVideoSourceCanWriteAudioClipOut(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	argsPath := filepath.Join(dir, "ffmpeg-args.txt")
+	installFakeFFmpegRecorderForCLITest(t, dir, argsPath, "audio clip")
+	video := filepath.Join(dir, "episode.mp4")
+	clipOut := filepath.Join(dir, "clip.mp3")
+	if err := os.WriteFile(video, []byte("fake video"), 0o644); err != nil {
+		t.Fatalf("write video: %v", err)
+	}
+	saveLocateRecord(t, jobstore.Record{
+		JobKey:     "locate-video-audio-clip",
+		Status:     jobstore.StatusCompleted,
+		SourcePath: video,
+		RawResponse: json.RawMessage(`{
+			"language_code":"en",
+			"text":"Hello video.",
+			"words":[
+				{"text":"Hello","start":1.2,"end":1.4,"type":"word"},
+				{"text":"video.","start":1.5,"end":1.8,"type":"word"}
+			],
+			"transcription_id":"tx_locate"
+		}`),
+	})
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"transcripts", "locate", video,
+		"--text", "Hello video",
+		"--clip-out", clipOut,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Clip *struct {
+				MediaType  string `json:"media_type"`
+				StreamCopy bool   `json:"stream_copy"`
+				Transcoded bool   `json:"transcoded"`
+			} `json:"clip"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.Clip == nil || env.Data.Clip.MediaType != "audio" || !env.Data.Clip.StreamCopy || env.Data.Clip.Transcoded {
+		t.Fatalf("clip metadata = %+v, want audio stream copy", env.Data.Clip)
+	}
+
+	args := "\n" + mustReadString(t, argsPath)
+	for _, want := range []string{
+		"\n-vn\n",
+		"\n-c\ncopy\n",
+	} {
+		if !strings.Contains(args, want) {
+			t.Fatalf("ffmpeg args = %q, want %q", args, want)
+		}
 	}
 }
 
@@ -1703,10 +1845,10 @@ func TestTranscriptLocateClipOutRequiresExistingSourceAudio(t *testing.T) {
 		"--clip-out", filepath.Join(dir, "clip.mp3"),
 	}, strings.NewReader(""), &stdout, &stderr, "test")
 	if err == nil {
-		t.Fatal("Execute() error = nil, want missing source audio error")
+		t.Fatal("Execute() error = nil, want missing source media error")
 	}
-	if !strings.Contains(stderr.String(), "could not read audio source "+audio) {
-		t.Fatalf("stderr = %q, want source audio error", stderr.String())
+	if !strings.Contains(stderr.String(), "could not read source media "+audio) {
+		t.Fatalf("stderr = %q, want source media error", stderr.String())
 	}
 }
 
@@ -1758,6 +1900,34 @@ printf clip > "$last"
 		t.Fatalf("write fake ffmpeg: %v", err)
 	}
 	t.Setenv("PATH", dir)
+}
+
+func installFakeFFmpegRecorderForCLITest(t *testing.T, dir, argsPath, content string) {
+	t.Helper()
+	path := filepath.Join(dir, "ffmpeg")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_FFMPEG_ARGS"
+last=
+for arg do
+  last="$arg"
+done
+printf '%s' "$FAKE_FFMPEG_CONTENT" > "$last"
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_FFMPEG_ARGS", argsPath)
+	t.Setenv("FAKE_FFMPEG_CONTENT", content)
+}
+
+func mustReadString(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(b)
 }
 
 func installFakeMergeTools(t *testing.T, dir, argsPath string) {
