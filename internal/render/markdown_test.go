@@ -27,6 +27,7 @@ func TestMarkdownRendersDiarizedTurns(t *testing.T) {
 	}, MarkdownOptions{
 		Title:       "Episode 1",
 		SourceFile:  "episode.mp3",
+		JobKey:      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		Model:       "scribe_v2",
 		GeneratedAt: time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC),
 		Diarized:    true,
@@ -35,6 +36,7 @@ func TestMarkdownRendersDiarizedTurns(t *testing.T) {
 	for _, want := range []string{
 		`title: "Episode 1"`,
 		`source_file: "episode.mp3"`,
+		`job_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"`,
 		`transcription_id: "tx_123"`,
 		"diarized: true",
 		"# Episode 1",
@@ -104,6 +106,53 @@ func TestMarkdownRendersNamedSpeakers(t *testing.T) {
 	}
 	if strings.Contains(got, "Speaker 1") || strings.Contains(got, "Speaker 2") {
 		t.Fatalf("Markdown() included fallback speaker labels:\n%s", got)
+	}
+}
+
+func TestMarkdownAggregatesNamedSpeakerTurnsWithoutTimestamps(t *testing.T) {
+	emilio0Start, emilio0End := 1.0, 1.3
+	emilio1Start, emilio1End := 4.0, 4.2
+	giada0Start, giada0End := 8.0, 8.1
+	giada1Start, giada1End := 10.0, 10.1
+	giada2Start, giada2End := 12.0, 12.1
+	emilio2Start, emilio2End := 16.0, 16.2
+	emilio3Start, emilio3End := 18.0, 18.2
+
+	got := Markdown(&elevenlabs.Transcript{
+		LanguageCode:    "it",
+		TranscriptionID: "tx_123",
+		Words: []elevenlabs.TranscriptWord{
+			{Text: `Si ferma un attimo il corvo, si guarda attorno. "Beh,`, Type: "word", Start: &emilio0Start, End: &emilio0End, SpeakerID: "speaker_0"},
+			{Text: `gli umani sono i peggiori."`, Type: "word", Start: &emilio1Start, End: &emilio1End, SpeakerID: "speaker_0"},
+			{Text: "E voi", Type: "word", Start: &giada0Start, End: &giada0End, SpeakerID: "speaker_1"},
+			{Text: "cosa", Type: "word", Start: &giada1Start, End: &giada1End, SpeakerID: "speaker_1"},
+			{Text: "c'entrate con il grifone?", Type: "word", Start: &giada2Start, End: &giada2End, SpeakerID: "speaker_1"},
+			{Text: "Ti guarda.", Type: "word", Start: &emilio2Start, End: &emilio2End, SpeakerID: "speaker_0"},
+			{Text: `"Queste domande sono sempre per la ricerca?"`, Type: "word", Start: &emilio3Start, End: &emilio3End, SpeakerID: "speaker_0"},
+		},
+	}, MarkdownOptions{
+		Title:        "Episode 1",
+		SourceFile:   "episode.mp3",
+		Model:        "scribe_v2",
+		GeneratedAt:  time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC),
+		Diarized:     true,
+		SpeakerNames: []string{"Emilio", "Giada"},
+	})
+
+	for _, want := range []string{
+		`Emilio: Si ferma un attimo il corvo, si guarda attorno. "Beh, gli umani sono i peggiori."`,
+		"Giada: E voi cosa c'entrate con il grifone?",
+		`Emilio: Ti guarda. "Queste domande sono sempre per la ricerca?"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Markdown() missing aggregated turn %q\n%s", want, got)
+		}
+	}
+	if count := strings.Count(got, "Emilio:"); count != 2 {
+		t.Fatalf("Emilio turn count = %d, want 2\n%s", count, got)
+	}
+	if count := strings.Count(got, "Giada:"); count != 1 {
+		t.Fatalf("Giada turn count = %d, want 1\n%s", count, got)
 	}
 }
 

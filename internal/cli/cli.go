@@ -22,9 +22,10 @@ import (
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 	"github.com/emiliopalmerini/podscribe/internal/locate"
-	"github.com/emiliopalmerini/podscribe/internal/mediaclip"
+	"github.com/emiliopalmerini/podscribe/internal/media"
 	"github.com/emiliopalmerini/podscribe/internal/output"
 	"github.com/emiliopalmerini/podscribe/internal/render"
+	"github.com/emiliopalmerini/podscribe/internal/transcriptedit"
 	"github.com/emiliopalmerini/podscribe/internal/transcription"
 )
 
@@ -912,7 +913,7 @@ func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath,
 		}
 		fmt.Fprintln(opts.errOut, "Rendering Markdown transcript...")
 	}
-	md := render.Markdown(transcript, markdownOptionsFromRenderRequest(renderReq))
+	md := render.Markdown(transcript, markdownOptionsFromRenderRequest(renderReq, meta.JobKey))
 	if err := os.WriteFile(outPath, []byte(md), 0o644); err != nil {
 		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write transcript to %s", outPath), err)
 	}
@@ -965,10 +966,11 @@ func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath,
 	return nil
 }
 
-func markdownOptionsFromRenderRequest(req jobstore.RenderRequest) render.MarkdownOptions {
+func markdownOptionsFromRenderRequest(req jobstore.RenderRequest, jobKey string) render.MarkdownOptions {
 	return render.MarkdownOptions{
 		Title:        req.Title,
 		SourceFile:   req.SourceFile,
+		JobKey:       jobKey,
 		Model:        req.Model,
 		GeneratedAt:  time.Now().UTC(),
 		Diarized:     req.Diarized,
@@ -1159,14 +1161,222 @@ func writeSubtitleHuman(w io.Writer, outputs []subtitleOutputMeta) {
 func newTranscriptsCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "transcripts",
-		Short: "Read or delete stored ElevenLabs transcripts",
+		Short: "Read, edit, or delete stored ElevenLabs transcripts",
 	}
 	cmd.AddCommand(newTranscriptGetCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptDeleteCommand(ctx, opts))
+	cmd.AddCommand(newTranscriptEditCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptLocateCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptImportWebhookCommand(opts))
 	cmd.AddCommand(newTranscriptSubtitlesCommand(opts))
 	return cmd
+}
+
+func newTranscriptEditCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
+	var outPath string
+	var outDir string
+	var jobKey string
+	var dryRun bool
+	var trimOuterMedia bool
+	var maxPauseDistance time.Duration
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "edit <transcript-file|->",
+		Short: "Render a rough cut by deleting words from a Markdown transcript",
+		Example: strings.TrimSpace(`
+  podscribe transcripts edit episode.transcript.md --dry-run
+  podscribe transcripts edit episode.transcript.md --out episode.edited.mp3
+  podscribe transcripts edit tracks.transcript.md --out-dir edited-stems/`),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+				return apperr.New(apperr.CodeInvalidInput, "provide an edited Markdown transcript file or - for stdin")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(outPath) != "" && strings.TrimSpace(outDir) != "" {
+				return apperr.New(apperr.CodeInvalidInput, "--out and --out-dir cannot both be set")
+			}
+			markdown, err := readTranscriptEditArg(opts.in, args[0])
+			if err != nil {
+				return err
+			}
+			doc, err := transcriptedit.ParseMarkdown(markdown)
+			if err != nil {
+				return err
+			}
+			jobKey = strings.TrimSpace(jobKey)
+			if jobKey != "" && doc.JobKey != "" && jobKey != doc.JobKey {
+				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("--job-key %s does not match transcript job_key %s", jobKey, doc.JobKey))
+			}
+			resolvedKey := firstNonEmptyString(jobKey, doc.JobKey)
+			if args[0] == "-" && resolvedKey == "" {
+				return apperr.New(apperr.CodeInvalidInput, "transcript read from stdin must contain job_key front matter or use --job-key")
+			}
+			entry, err := resolveLocateRecord(args[0], resolvedKey)
+			if err != nil {
+				return err
+			}
+			transcript, _, err := transcriptFromRaw(entry.Record.RawResponse, entry.Path)
+			if err != nil {
+				return err
+			}
+			plan, err := transcriptedit.Build(doc, transcript, transcriptedit.Options{
+				TrimOuterMedia:   trimOuterMedia,
+				MaxPauseDistance: maxPauseDistance,
+			})
+			if err != nil {
+				return err
+			}
+			if err := validateTranscriptEditSources(entry.Record); err != nil {
+				return err
+			}
+			targets, err := resolveTranscriptEditTargets(entry.Record, outPath, outDir, dryRun)
+			if err != nil {
+				return err
+			}
+
+			var editResult *media.EditResult
+			if !dryRun {
+				result, err := media.Edit(ctx, media.EditRequest{Slices: plan.RetainedSlices, Targets: targets, Force: force})
+				if err != nil {
+					return err
+				}
+				editResult = &result
+			}
+			data := map[string]any{
+				"job_key":                    entry.Record.JobKey,
+				"cache_path":                 entry.Path,
+				"transcript_path":            args[0],
+				"dry_run":                    dryRun,
+				"trim_outer_media":           trimOuterMedia,
+				"max_pause_distance_seconds": maxPauseDistance.Seconds(),
+				"plan":                       plan,
+			}
+			if editResult != nil {
+				data["edit"] = editResult
+			}
+			if opts.json {
+				return output.JSONSuccess(opts.out, data)
+			}
+			if dryRun {
+				fmt.Fprintf(opts.out, "Cuts: %d\n", len(plan.DeletedSlices))
+				fmt.Fprintf(opts.out, "Original duration: %.3fs\n", plan.DurationSeconds)
+				fmt.Fprintf(opts.out, "Edited duration: %.3fs\n", plan.OutputDurationSeconds)
+				fmt.Fprintln(opts.out, "No files written.")
+				return nil
+			}
+			for _, edited := range editResult.Outputs {
+				fmt.Fprintf(opts.out, "Wrote %s\n", edited.OutputPath)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&outPath, "out", "", "write one edited audio or video file to this path")
+	cmd.Flags().StringVar(&outDir, "out-dir", "", "directory for aligned edited track files")
+	cmd.Flags().StringVar(&jobKey, "job-key", "", "use this completed local transcription job")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "validate and print the edit plan without writing media")
+	cmd.Flags().BoolVar(&trimOuterMedia, "trim-outer-media", false, "remove media before the first and after the last retained word")
+	cmd.Flags().DurationVar(&maxPauseDistance, "max-pause-distance", 500*time.Millisecond, "maximum nearby pause to retain at each cut boundary")
+	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing edited media files")
+	return cmd
+}
+
+func readTranscriptEditArg(in io.Reader, arg string) ([]byte, error) {
+	if arg == "-" {
+		payload, err := io.ReadAll(in)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, "could not read edited transcript from stdin", err)
+		}
+		return payload, nil
+	}
+	payload, err := os.ReadFile(arg)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read edited transcript %s", arg), err)
+	}
+	return payload, nil
+}
+
+func validateTranscriptEditSources(record jobstore.Record) error {
+	if strings.TrimSpace(record.AudioSHA256) == "" {
+		return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include a source content hash", record.JobKey))
+	}
+	var currentHash string
+	var err error
+	if len(record.InputTracks) > 0 {
+		tracks := make([]audiomerge.Track, 0, len(record.InputTracks))
+		for _, track := range record.InputTracks {
+			tracks = append(tracks, audiomerge.Track{Name: track.Name, Path: track.Path, Offset: time.Duration(track.OffsetNanos)})
+		}
+		if record.RemoteRequest.UseMultiChannel {
+			currentHash, err = audiomerge.ContentHash(tracks)
+		} else {
+			currentHash, err = audiomerge.MixdownContentHash(tracks)
+		}
+	} else {
+		if strings.TrimSpace(record.SourcePath) == "" {
+			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include source media paths", record.JobKey))
+		}
+		currentHash, err = jobstore.FileSHA256(record.SourcePath)
+	}
+	if err != nil {
+		return err
+	}
+	if currentHash != record.AudioSHA256 {
+		return apperr.New(apperr.CodeInvalidInput, "source media has changed since transcription; restore the original files or transcribe the current media")
+	}
+	return nil
+}
+
+func resolveTranscriptEditTargets(record jobstore.Record, outPath, outDir string, dryRun bool) ([]media.EditTarget, error) {
+	outPath = strings.TrimSpace(outPath)
+	outDir = strings.TrimSpace(outDir)
+	if len(record.InputTracks) == 0 {
+		if outDir != "" {
+			return nil, apperr.New(apperr.CodeInvalidInput, "single-source transcript edits use --out, not --out-dir")
+		}
+		if outPath == "" {
+			if dryRun {
+				return nil, nil
+			}
+			return nil, apperr.New(apperr.CodeInvalidInput, "provide --out for the edited media file")
+		}
+		return []media.EditTarget{{Name: strings.TrimSuffix(filepath.Base(record.SourcePath), filepath.Ext(record.SourcePath)), SourcePath: record.SourcePath, OutputPath: outPath}}, nil
+	}
+	if outPath != "" {
+		return nil, apperr.New(apperr.CodeInvalidInput, "multitrack transcript edits use --out-dir, not --out")
+	}
+	if outDir == "" {
+		if dryRun {
+			return nil, nil
+		}
+		return nil, apperr.New(apperr.CodeInvalidInput, "provide --out-dir for aligned edited track files")
+	}
+	info, err := os.Stat(outDir)
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not inspect edited track output directory %s", outDir), err)
+	}
+	if !info.IsDir() {
+		return nil, apperr.New(apperr.CodeInvalidInput, "edited track output path must be a directory")
+	}
+	seen := map[string]string{}
+	targets := make([]media.EditTarget, 0, len(record.InputTracks))
+	for _, track := range record.InputTracks {
+		ext := filepath.Ext(track.Path)
+		base := strings.TrimSuffix(filepath.Base(track.Path), ext)
+		outputPath := filepath.Join(outDir, base+".edited"+ext)
+		identity, err := filepath.Abs(outputPath)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not resolve edited track output %s", outputPath), err)
+		}
+		identity = filepath.Clean(identity)
+		if previous, exists := seen[identity]; exists {
+			return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("tracks %q and %q produce the same output filename %s", previous, track.Name, filepath.Base(outputPath)))
+		}
+		seen[identity] = track.Name
+		targets = append(targets, media.EditTarget{Name: track.Name, SourcePath: track.Path, OutputPath: outputPath, Offset: time.Duration(track.OffsetNanos)})
+	}
+	return targets, nil
 }
 
 func newTranscriptGetCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
@@ -1483,7 +1693,7 @@ func resolveLocateRecord(path, jobKey string) (jobstore.Entry, error) {
 	return matches[0], nil
 }
 
-func writeLocateClip(ctx context.Context, record jobstore.Record, matches []locate.Match, clipOut string, force bool) (*mediaclip.Result, error) {
+func writeLocateClip(ctx context.Context, record jobstore.Record, matches []locate.Match, clipOut string, force bool) (*media.ClipResult, error) {
 	clipOut = strings.TrimSpace(clipOut)
 	if clipOut == "" {
 		return nil, nil
@@ -1495,12 +1705,14 @@ func writeLocateClip(ctx context.Context, record jobstore.Record, matches []loca
 		return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include a source media path; cannot use --clip-out", record.JobKey))
 	}
 	match := matches[0]
-	clip, err := mediaclip.Clip(ctx, mediaclip.Request{
-		SourcePath:   record.SourcePath,
-		OutputPath:   clipOut,
-		StartSeconds: match.StartSeconds,
-		EndSeconds:   match.EndSeconds,
-		Force:        force,
+	clip, err := media.Clip(ctx, media.ClipRequest{
+		SourcePath: record.SourcePath,
+		OutputPath: clipOut,
+		Slice: media.Slice{
+			StartSeconds: match.StartSeconds,
+			EndSeconds:   match.EndSeconds,
+		},
+		Force: force,
 	})
 	if err != nil {
 		return nil, err
@@ -1520,10 +1732,10 @@ func resolveClipSubtitleTargets(clipOut string, clipSubtitles bool, format, outP
 	return resolveSubtitleTargets(format, outPath, "", clipOut)
 }
 
-func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *mediaclip.Result, subtitleOutputs []subtitleOutputMeta) {
+func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *media.ClipResult, subtitleOutputs []subtitleOutputMeta) {
 	sourcePath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath)
 	sourceLabel := "Audio"
-	if mediaclip.IsVideoPath(sourcePath) {
+	if media.IsVideoPath(sourcePath) {
 		sourceLabel = "Video"
 	}
 	if len(matches) == 1 {
@@ -1616,7 +1828,7 @@ func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
 				if renderReq.Model == "" {
 					renderReq.Model = record.RemoteRequest.Model
 				}
-				md := render.Markdown(transcript, markdownOptionsFromRenderRequest(renderReq))
+				md := render.Markdown(transcript, markdownOptionsFromRenderRequest(renderReq, jobKey))
 				if err := os.WriteFile(targetOut, []byte(md), 0o644); err != nil {
 					return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write transcript to %s", targetOut), err)
 				}
@@ -1705,7 +1917,7 @@ func validateAudioPath(path string) (int64, error) {
 }
 
 func isVideoPath(path string) bool {
-	return mediaclip.IsVideoPath(path)
+	return media.IsVideoPath(path)
 }
 
 func validateTranscribeFlags(flags transcribeFlags) error {

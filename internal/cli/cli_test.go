@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/emiliopalmerini/elevenlabs-go/elevenlabs"
+	"github.com/emiliopalmerini/podscribe/internal/audiomerge"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 )
 
@@ -1852,6 +1854,222 @@ func TestTranscriptLocateClipOutRequiresExistingSourceAudio(t *testing.T) {
 	}
 }
 
+func TestTranscriptEditDryRunJSONPlansDeletedWordsWithoutFFmpeg(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	source := filepath.Join(dir, "episode.wav")
+	if err := os.WriteFile(source, []byte("source audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := jobstore.FileSHA256(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobKey := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	transcriptPath := filepath.Join(dir, "episode.transcript.md")
+	raw, err := json.Marshal(timedEditTranscript(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocateRecord(t, jobstore.Record{JobKey: jobKey, Status: jobstore.StatusCompleted, AudioSHA256: hash, SourcePath: source, OutputPath: transcriptPath, RawResponse: raw})
+	markdown := "---\njob_key: \"" + jobKey + "\"\n---\n\n# Episode\n\n## Transcript\n\nHello again.\n"
+	if err := os.WriteFile(transcriptPath, []byte(markdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{"--json", "transcripts", "edit", transcriptPath, "--dry-run"}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v, stderr=%s", err, stderr.String())
+	}
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			JobKey string `json:"job_key"`
+			DryRun bool   `json:"dry_run"`
+			Plan   struct {
+				DeletedWords   int              `json:"deleted_words"`
+				RetainedSlices []map[string]any `json:"retained_slices"`
+			} `json:"plan"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("decode stdout: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || !env.Data.DryRun || env.Data.JobKey != jobKey || env.Data.Plan.DeletedWords != 1 || len(env.Data.Plan.RetainedSlices) != 2 {
+		t.Fatalf("response = %+v", env)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestTranscriptEditWritesSingleMediaOutput(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	installFakeEditFFmpegForCLITest(t, dir)
+	source := filepath.Join(dir, "episode.wav")
+	outputPath := filepath.Join(dir, "episode.edited.wav")
+	if err := os.WriteFile(source, []byte("source audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := jobstore.FileSHA256(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobKey := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	transcriptPath := filepath.Join(dir, "episode.transcript.md")
+	raw, err := json.Marshal(timedEditTranscript(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocateRecord(t, jobstore.Record{JobKey: jobKey, Status: jobstore.StatusCompleted, AudioSHA256: hash, SourcePath: source, OutputPath: transcriptPath, RawResponse: raw})
+	markdown := "---\njob_key: \"" + jobKey + "\"\n---\n\n## Transcript\n\nHello again.\n"
+	if err := os.WriteFile(transcriptPath, []byte(markdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{"transcripts", "edit", transcriptPath, "--out", outputPath}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v, stderr=%s", err, stderr.String())
+	}
+	if got := mustReadString(t, outputPath); got != "edited" {
+		t.Fatalf("output = %q, want edited", got)
+	}
+	if !strings.Contains(stdout.String(), "Wrote "+outputPath) {
+		t.Fatalf("stdout = %q, want output path", stdout.String())
+	}
+}
+
+func TestTranscriptEditWritesAlignedMultitrackOutputs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	installFakeEditFFmpegForCLITest(t, dir)
+	host := filepath.Join(dir, "host.wav")
+	guest := filepath.Join(dir, "guest.wav")
+	for path, content := range map[string]string{host: "host audio", guest: "guest audio"} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracks := []audiomerge.Track{{Name: "Host", Path: host}, {Name: "Guest", Path: guest, Offset: 500 * time.Millisecond}}
+	hash, err := audiomerge.ContentHash(tracks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobKey := "1111111111111111111111111111111111111111111111111111111111111111"
+	transcriptPath := filepath.Join(dir, "tracks.transcript.md")
+	raw, err := json.Marshal(timedEditTranscript(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocateRecord(t, jobstore.Record{
+		JobKey:      jobKey,
+		Status:      jobstore.StatusCompleted,
+		AudioSHA256: hash,
+		OutputPath:  transcriptPath,
+		RawResponse: raw,
+		RemoteRequest: jobstore.RemoteRequest{
+			UseMultiChannel: true,
+		},
+		InputTracks: []jobstore.InputTrack{
+			{Name: "Host", Path: host},
+			{Name: "Guest", Path: guest, OffsetNanos: int64(500 * time.Millisecond)},
+		},
+	})
+	markdown := "---\njob_key: \"" + jobKey + "\"\n---\n\n## Transcript\n\nHello again.\n"
+	if err := os.WriteFile(transcriptPath, []byte(markdown), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "edited")
+	if err := os.Mkdir(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{"transcripts", "edit", transcriptPath, "--out-dir", outDir}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v, stderr=%s", err, stderr.String())
+	}
+	for _, path := range []string{filepath.Join(outDir, "host.edited.wav"), filepath.Join(outDir, "guest.edited.wav")} {
+		if got := mustReadString(t, path); got != "edited" {
+			t.Fatalf("%s = %q, want edited", path, got)
+		}
+	}
+}
+
+func TestTranscriptEditRejectsChangedSourceMedia(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	source := filepath.Join(dir, "episode.wav")
+	if err := os.WriteFile(source, []byte("changed source"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jobKey := "2222222222222222222222222222222222222222222222222222222222222222"
+	transcriptPath := filepath.Join(dir, "episode.transcript.md")
+	raw, err := json.Marshal(timedEditTranscript(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocateRecord(t, jobstore.Record{JobKey: jobKey, Status: jobstore.StatusCompleted, AudioSHA256: "stale", SourcePath: source, OutputPath: transcriptPath, RawResponse: raw})
+	if err := os.WriteFile(transcriptPath, []byte("---\njob_key: \""+jobKey+"\"\n---\n\n## Transcript\n\nHello again.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{"transcripts", "edit", transcriptPath, "--dry-run"}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil || !strings.Contains(stderr.String(), "changed since transcription") {
+		t.Fatalf("error = %v, stderr=%q, want source drift error", err, stderr.String())
+	}
+}
+
+func TestTranscriptEditReadsMarkdownFromStdinUsingEmbeddedJobKey(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	source := filepath.Join(dir, "episode.wav")
+	if err := os.WriteFile(source, []byte("source audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := jobstore.FileSHA256(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobKey := "3333333333333333333333333333333333333333333333333333333333333333"
+	raw, err := json.Marshal(timedEditTranscript(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveLocateRecord(t, jobstore.Record{JobKey: jobKey, Status: jobstore.StatusCompleted, AudioSHA256: hash, SourcePath: source, RawResponse: raw})
+	markdown := "---\njob_key: \"" + jobKey + "\"\n---\n\n## Transcript\n\nHello again.\n"
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{"transcripts", "edit", "-", "--dry-run"}, strings.NewReader(markdown), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v, stderr=%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "No files written.") {
+		t.Fatalf("stdout = %q, want dry-run summary", stdout.String())
+	}
+}
+
+func timedEditTranscript(t *testing.T) *sdk.Transcript {
+	t.Helper()
+	duration := 5.0
+	start0, end0 := 1.0, 1.2
+	start1, end1 := 2.0, 2.2
+	start2, end2 := 3.0, 3.2
+	return &sdk.Transcript{
+		AudioDurationSecs: &duration,
+		Words: []sdk.TranscriptWord{
+			{Text: "Hello", Type: "word", Start: &start0, End: &end0},
+			{Text: "remove", Type: "word", Start: &start1, End: &end1},
+			{Text: "again.", Type: "word", Start: &start2, End: &end2},
+		},
+	}
+}
+
 func TestTranscribeRejectsMoreSpeakerNamesThanExplicitSpeakers(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ELEVENLABS_API_KEY", "")
@@ -1895,6 +2113,22 @@ for arg do
   last="$arg"
 done
 printf clip > "$last"
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+	t.Setenv("PATH", dir)
+}
+
+func installFakeEditFFmpegForCLITest(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, "ffmpeg")
+	script := `#!/bin/sh
+for arg do
+  case "$arg" in
+    *.podscribe-*) printf edited > "$arg" ;;
+  esac
+done
 `
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake ffmpeg: %v", err)

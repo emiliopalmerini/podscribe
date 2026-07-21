@@ -163,6 +163,27 @@ podscribe transcripts get <transcription-id> --out transcript.json
 podscribe transcripts delete <transcription-id> --yes
 ```
 
+Create a rough cut by deleting unwanted words from the generated Markdown transcript, then render the retained media:
+
+```bash
+podscribe transcripts edit episode.transcript.md --dry-run
+podscribe transcripts edit episode.transcript.md --out episode.edited.mp3
+podscribe transcripts edit episode.transcript.md \
+  --out episode.edited.mp3 \
+  --max-pause-distance 750ms
+```
+
+Editing is local and deletion-only. Retained text must match the original transcript in its original order; inserted, corrected, reordered, partially retained, or ambiguous words fail before media is written. Formatting and punctuation changes do not affect matching. The default preserves untranscribed intro and outro media and keeps up to `500ms` of nearby pause at each cut boundary. Use `--trim-outer-media` to trim to the retained speech.
+
+Single audio and video jobs use `--out`. Multitrack jobs apply the same edit timeline to every original track and write aligned, equal-duration stems through `--out-dir`:
+
+```bash
+mkdir edited-stems
+podscribe transcripts edit tracks.transcript.md --out-dir edited-stems
+```
+
+Stem filenames use `<source-base>.edited<source-extension>`. Colliding source basenames are rejected. Existing outputs are not replaced unless `--force` is set. Podscribe verifies source content against the completed transcription job before rendering, stages every output beside its destination, and preserves existing outputs when ffmpeg fails. Pass `-` to read edited Markdown from stdin; the document must contain `job_key` front matter or the command must include `--job-key`.
+
 Locate selected transcript text in the cached word timings:
 
 ```bash
@@ -222,6 +243,7 @@ Markdown transcripts use YAML front matter followed by editable transcript block
 ---
 title: "episode"
 source_file: "episode.mp3"
+job_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 provider: "elevenlabs"
 model: "scribe_v2"
 language_code: "en"

@@ -16,6 +16,7 @@ import (
 type MarkdownOptions struct {
 	Title      string
 	SourceFile string
+	JobKey     string
 	Model      string
 
 	GeneratedAt  time.Time
@@ -77,6 +78,7 @@ func writeFrontMatter(b *strings.Builder, resp *elevenlabs.Transcript, opts Mark
 	fmt.Fprintln(b, "---")
 	yamlString(b, "title", opts.Title)
 	yamlString(b, "source_file", opts.SourceFile)
+	yamlString(b, "job_key", opts.JobKey)
 	yamlString(b, "provider", "elevenlabs")
 	yamlString(b, "model", opts.Model)
 	yamlString(b, "language_code", first.LanguageCode)
@@ -111,6 +113,9 @@ func writeChunk(b *strings.Builder, chunk elevenlabs.Transcript, diarized, times
 	}
 
 	blocks := groupWords(chunk.Words)
+	if diarized && !timestamps {
+		blocks = mergeAdjacentSpeakerBlocks(blocks)
+	}
 	for _, block := range blocks {
 		line := strings.TrimSpace(block.Text)
 		if diarized && block.Speaker != "" {
@@ -191,6 +196,34 @@ func groupWords(words []elevenlabs.TranscriptWord) []block {
 		return *blocks[i].Start < *blocks[j].Start
 	})
 	return blocks
+}
+
+func mergeAdjacentSpeakerBlocks(blocks []block) []block {
+	if len(blocks) < 2 {
+		return blocks
+	}
+	merged := make([]block, 0, len(blocks))
+	for _, next := range blocks {
+		lastIndex := len(merged) - 1
+		if next.Speaker != "" && lastIndex >= 0 && merged[lastIndex].Speaker == next.Speaker {
+			merged[lastIndex].Text = joinBlockText(merged[lastIndex].Text, next.Text)
+			continue
+		}
+		merged = append(merged, next)
+	}
+	return merged
+}
+
+func joinBlockText(a, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	return a + " " + b
 }
 
 func appendToken(b *strings.Builder, token, typ string) {
