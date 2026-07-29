@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/emiliopalmerini/podscribe/internal/apperr"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 )
 
@@ -43,6 +44,64 @@ func TestDoctorJSONWithoutAuth(t *testing.T) {
 	}
 	if stderr.Len() != 0 {
 		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestDoctorStrictFailsWithoutAuth(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{"--json", "doctor", "--strict"}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want strict health-check failure")
+	}
+	var env struct {
+		OK    bool `json:"ok"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if unmarshalErr := json.Unmarshal(stdout.Bytes(), &env); unmarshalErr != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", unmarshalErr, stdout.String())
+	}
+	if env.OK || env.Error.Code != "auth_error" {
+		t.Fatalf("doctor JSON error = %+v", env)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestCommandsRejectUnexpectedArguments(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"doctor", "unexpected"},
+		{"init", "unexpected", "--api-key", "test-key"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test"); err == nil {
+				t.Fatal("Execute() error = nil, want unexpected argument error")
+			}
+		})
+	}
+}
+
+func TestCLIUsageErrorsAreInvalidInput(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"unknown-command"},
+		{"--unknown-flag"},
+		{"doctor", "unexpected"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test")
+			if got := apperr.Code(err); got != apperr.CodeInvalidInput {
+				t.Fatalf("error code = %q, want %q; error=%v", got, apperr.CodeInvalidInput, err)
+			}
+		})
 	}
 }
 
@@ -90,6 +149,37 @@ func TestVersionFlagHonorsJSON(t *testing.T) {
 	}
 }
 
+func TestJSONVersionDoesNotBypassUnknownFlags(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{"--unknown", "--json", "--version"}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want unknown flag error")
+	}
+	if !strings.Contains(stderr.String(), "unknown flag") {
+		t.Fatalf("stderr = %q, want unknown flag error", stderr.String())
+	}
+}
+
+func TestJSONVersionAcceptsExplicitFalseBooleanFlags(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{"--json", "--quiet=false", "--version"}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstderr=%s", err, stderr.String())
+	}
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Version string `json:"version"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Data.Version != "test" {
+		t.Fatalf("version JSON = %+v", env)
+	}
+}
+
 func TestHelpIncludesVersionFlags(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	err := Execute(context.Background(), []string{"--help"}, strings.NewReader(""), &stdout, &stderr, "test")
@@ -103,6 +193,152 @@ func TestHelpIncludesVersionFlags(t *testing.T) {
 		t.Fatalf("stderr = %q, want empty", stderr.String())
 	}
 }
+
+func TestRenderMarkdownReadsTranscriptFromStdin(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"render", "markdown",
+		"--title", "Episode 12",
+		"--source-file", "episode.mp3",
+		"--model", "scribe_v2",
+		"--timestamps",
+	}, strings.NewReader(testTranscriptJSON), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{
+		`title: "Episode 12"`,
+		`source_file: "episode.mp3"`,
+		"# Episode 12",
+		"[00:00:01] Hello world.",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
+		}
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestRenderSubtitleFiltersReadFileOrStdin(t *testing.T) {
+	dir := t.TempDir()
+	transcriptPath := filepath.Join(dir, "transcript.json")
+	if err := os.WriteFile(transcriptPath, []byte(testTranscriptJSON), 0o644); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		in         io.Reader
+		wantPrefix string
+		wantTime   string
+	}{
+		{
+			name:       "srt from stdin",
+			args:       []string{"render", "srt"},
+			in:         strings.NewReader(testTranscriptJSON),
+			wantPrefix: "1\n",
+			wantTime:   "00:00:01,200 --> 00:00:01,800",
+		},
+		{
+			name:       "vtt from file",
+			args:       []string{"render", "vtt", transcriptPath},
+			in:         strings.NewReader(""),
+			wantPrefix: "WEBVTT\n\n",
+			wantTime:   "00:00:01.200 --> 00:00:01.800",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			err := Execute(context.Background(), tc.args, tc.in, &stdout, &stderr, "test")
+			if err != nil {
+				t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+			}
+			if !strings.HasPrefix(stdout.String(), tc.wantPrefix) || !strings.Contains(stdout.String(), tc.wantTime) || !strings.Contains(stdout.String(), "Hello world.") {
+				t.Fatalf("stdout = %q", stdout.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want empty", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRenderRejectsJSONEnvelopeMode(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{"--json", "render", "srt"}, strings.NewReader(testTranscriptJSON), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want stdout ownership error")
+	}
+	var env struct {
+		OK    bool `json:"ok"`
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if unmarshalErr := json.Unmarshal(stdout.Bytes(), &env); unmarshalErr != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", unmarshalErr, stdout.String())
+	}
+	if env.OK || env.Error.Code != "invalid_input" {
+		t.Fatalf("render JSON error = %+v", env)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+}
+
+func TestTranscriptGetRequiresOverwriteForExistingOutput(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "transcript.json")
+	if err := os.WriteFile(outPath, []byte("keep\n"), 0o644); err != nil {
+		t.Fatalf("write existing output: %v", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/speech-to-text/transcripts/tx_123" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = w.Write([]byte(testTranscriptJSON))
+	}))
+	defer server.Close()
+
+	baseArgs := []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcripts", "get", "tx_123",
+		"--out", outPath,
+	}
+	var stdout, stderr bytes.Buffer
+	if err := Execute(context.Background(), baseArgs, strings.NewReader(""), &stdout, &stderr, "test"); err == nil {
+		t.Fatal("Execute() error = nil, want overwrite protection")
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read protected output: %v", err)
+	}
+	if string(got) != "keep\n" {
+		t.Fatalf("protected output = %q, want unchanged content", got)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	args := append(append([]string(nil), baseArgs...), "--overwrite")
+	if err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("overwrite Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	got, err = os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read replaced output: %v", err)
+	}
+	if !strings.Contains(string(got), `"transcription_id":"tx_123"`) {
+		t.Fatalf("replaced output = %q", got)
+	}
+}
+
+const testTranscriptJSON = `{"language_code":"en","text":"Hello world.","words":[{"text":"Hello","start":1.2,"end":1.4,"type":"word"},{"text":"world.","start":1.5,"end":1.8,"type":"word"}],"transcription_id":"tx_123"}`
 
 func TestDefaultTranscriptPath(t *testing.T) {
 	got := defaultTranscriptPath("/tmp/audio/episode.final.mp3")
@@ -217,6 +453,159 @@ func TestTranscribeJSONSuppressesUploadProgress(t *testing.T) {
 	}
 	if !env.OK || env.Data.OutputPath != defaultTranscriptPath(audio) {
 		t.Fatalf("transcribe JSON = %+v", env)
+	}
+}
+
+func TestTranscribeQuietSuppressesProgress(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	audio := filepath.Join(t.TempDir(), "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server := newTranscribeTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--quiet",
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("stderr = %q, want empty", stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Wrote ") {
+		t.Fatalf("stdout = %q, want success output", stdout.String())
+	}
+}
+
+func TestTranscribeCanWriteMarkdownToStdout(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+	workingDir := t.TempDir()
+	previousDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd() error = %v", err)
+	}
+	if err := os.Chdir(workingDir); err != nil {
+		t.Fatalf("Chdir() error = %v", err)
+	}
+	defer func() {
+		if err := os.Chdir(previousDir); err != nil {
+			t.Fatalf("restore working directory: %v", err)
+		}
+	}()
+
+	audio := filepath.Join(t.TempDir(), "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server := newTranscribeTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	err = Execute(context.Background(), []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+		"--out", "-",
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.HasPrefix(stdout.String(), "---\n") || !strings.Contains(stdout.String(), "Hello world.") {
+		t.Fatalf("stdout = %q, want Markdown transcript", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "Wrote ") {
+		t.Fatalf("stdout contains status text: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "Rendering Markdown transcript") {
+		t.Fatalf("stderr = %q, want rendering diagnostic", stderr.String())
+	}
+	if _, err := os.Stat("-"); !os.IsNotExist(err) {
+		t.Fatalf("literal - output exists or stat failed unexpectedly: %v", err)
+	}
+}
+
+func TestTranscribeStdoutRejectsJSONEnvelopeMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	audio := filepath.Join(t.TempDir(), "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--json",
+		"transcribe", audio,
+		"--out", "-",
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want stdout ownership error")
+	}
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if unmarshalErr := json.Unmarshal(stdout.Bytes(), &env); unmarshalErr != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", unmarshalErr, stdout.String())
+	}
+	if env.Error.Code != "invalid_input" {
+		t.Fatalf("error code = %q, want invalid_input", env.Error.Code)
+	}
+}
+
+func TestTranscribeReadsMediaFromStdin(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+	server, postCount := newCacheTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", "-",
+		"--input-name", "episode.mp3",
+		"--out", "-",
+	}, strings.NewReader("streamed audio bytes"), &stdout, &stderr, "test")
+	if err != nil {
+		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if *postCount != 1 {
+		t.Fatalf("transcribe POST count = %d, want 1", *postCount)
+	}
+	if !strings.Contains(stdout.String(), `source_file: "episode.mp3"`) || !strings.Contains(stdout.String(), "Hello world.") {
+		t.Fatalf("stdout = %q, want stdin transcript", stdout.String())
+	}
+	entries, err := jobstore.List()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("jobstore.List() = %+v, %v; want one entry", entries, err)
+	}
+	if entries[0].Record.SourcePath != "" {
+		t.Fatalf("cached source path = %q, want no temporary stdin path", entries[0].Record.SourcePath)
+	}
+}
+
+func TestTranscribeStdinRequiresInputName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"transcribe", "-",
+		"--out", "-",
+	}, strings.NewReader("streamed audio bytes"), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want input name error")
+	}
+	if apperr.Code(err) != apperr.CodeInvalidInput || !strings.Contains(stderr.String(), "--input-name") {
+		t.Fatalf("error = %v; stderr = %q", err, stderr.String())
 	}
 }
 
@@ -977,6 +1366,185 @@ func TestTranscribeReusesCompletedJobCache(t *testing.T) {
 	}
 }
 
+func TestTranscribeOverwriteReusesCompletedJobCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	outPath := filepath.Join(dir, "episode.md")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server, postCount := newCacheTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	args := []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+		"--out", outPath,
+	}
+	if err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("first Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if err := os.WriteFile(outPath, []byte("locally edited"), 0o644); err != nil {
+		t.Fatalf("edit transcript: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	args = append(args, "--overwrite")
+	if err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("overwrite Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if *postCount != 1 {
+		t.Fatalf("transcribe POST count = %d, want 1", *postCount)
+	}
+	md, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read overwritten transcript: %v", err)
+	}
+	if !strings.Contains(string(md), "Hello world.") {
+		t.Fatalf("overwritten transcript = %q, want cached transcript", md)
+	}
+}
+
+func TestTranscribeRetranscribeBypassesCompletedJobCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server, postCount := newCacheTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	baseArgs := []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+	}
+	firstArgs := append(append([]string(nil), baseArgs...), "--out", filepath.Join(dir, "first.md"))
+	if err := Execute(context.Background(), firstArgs, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("first Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	secondArgs := append(append([]string(nil), baseArgs...), "--out", filepath.Join(dir, "second.md"), "--retranscribe")
+	if err := Execute(context.Background(), secondArgs, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("retranscribe Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	if *postCount != 2 {
+		t.Fatalf("transcribe POST count = %d, want 2", *postCount)
+	}
+}
+
+func TestTranscribeFailedRetranscriptionPreservesCompletedCache(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELEVENLABS_API_KEY", "")
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+	server := newRetranscribeFailureTestServer(t)
+	defer server.Close()
+
+	var stdout, stderr bytes.Buffer
+	baseArgs := []string{
+		"--api-key", "test-key",
+		"--base-url", server.URL,
+		"transcribe", audio,
+	}
+	firstArgs := append(append([]string(nil), baseArgs...), "--out", filepath.Join(dir, "first.md"))
+	if err := Execute(context.Background(), firstArgs, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+		t.Fatalf("first Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+	entries, err := jobstore.List()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("jobstore.List() = %+v, %v; want one entry", entries, err)
+	}
+	originalRaw := append([]byte(nil), entries[0].Record.RawResponse...)
+
+	stdout.Reset()
+	stderr.Reset()
+	secondArgs := append(append([]string(nil), baseArgs...), "--out", filepath.Join(dir, "second.md"), "--retranscribe")
+	if err := Execute(context.Background(), secondArgs, strings.NewReader(""), &stdout, &stderr, "test"); err == nil {
+		t.Fatal("retranscribe Execute() error = nil, want provider error")
+	}
+	record, found, err := jobstore.Load(entries[0].Record.JobKey)
+	if err != nil || !found {
+		t.Fatalf("jobstore.Load() = %+v, %v, %v", record, found, err)
+	}
+	if record.Status != jobstore.StatusCompleted {
+		t.Fatalf("cache status = %q, want completed", record.Status)
+	}
+	if !bytes.Equal(record.RawResponse, originalRaw) {
+		t.Fatal("failed retranscription replaced completed raw transcript")
+	}
+}
+
+func TestTranscribeRejectsOutputPathMatchingSource(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	audio := filepath.Join(t.TempDir(), "episode.mp3")
+	original := []byte("fake audio")
+	if err := os.WriteFile(audio, original, 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"transcribe", audio,
+		"--out", audio,
+		"--overwrite",
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want source/output collision error")
+	}
+	if !strings.Contains(stderr.String(), "output path must differ from input path") {
+		t.Fatalf("stderr = %q, want collision error", stderr.String())
+	}
+	got, readErr := os.ReadFile(audio)
+	if readErr != nil {
+		t.Fatalf("read source after rejection: %v", readErr)
+	}
+	if !bytes.Equal(got, original) {
+		t.Fatalf("source content = %q, want %q", got, original)
+	}
+}
+
+func TestTranscribeRejectsCollidingOutputPaths(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	audio := filepath.Join(dir, "episode.mp3")
+	output := filepath.Join(dir, "episode.out")
+	if err := os.WriteFile(audio, []byte("fake audio"), 0o644); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := Execute(context.Background(), []string{
+		"transcribe", audio,
+		"--out", output,
+		"--raw-out", output,
+	}, strings.NewReader(""), &stdout, &stderr, "test")
+	if err == nil {
+		t.Fatal("Execute() error = nil, want output collision error")
+	}
+	if !strings.Contains(stderr.String(), "output paths must be distinct") {
+		t.Fatalf("stderr = %q, want output collision error", stderr.String())
+	}
+}
+
 func TestTranscribeWritesSubtitlesAndReusesCache(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("ELEVENLABS_API_KEY", "")
@@ -1107,7 +1675,7 @@ func TestTranscribeSubmittedJobBlocksAutomaticRetry(t *testing.T) {
 	if *postCount != 1 {
 		t.Fatalf("transcribe POST count = %d, want 1", *postCount)
 	}
-	if !strings.Contains(stderr.String(), "is submitted") || !strings.Contains(stderr.String(), "--force") {
+	if !strings.Contains(stderr.String(), "is submitted") || !strings.Contains(stderr.String(), "--retranscribe") {
 		t.Fatalf("stderr = %q, want submitted retry guidance", stderr.String())
 	}
 }
@@ -2113,6 +2681,44 @@ func newCacheTestServer(t *testing.T) (*httptest.Server, *int) {
 		_, _ = w.Write([]byte(`{"language_code":"en","text":"Hello world.","words":[{"text":"Hello","start":1.2,"end":1.4,"type":"word"},{"text":"world.","start":1.5,"end":1.8,"type":"word"}],"transcription_id":"tx_123"}`))
 	}))
 	return server, &postCount
+}
+
+func newRetranscribeFailureTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	postCount := 0
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/user" {
+			_, _ = w.Write([]byte(`{"user_id":"user_test","seat_type":"workspace_admin","created_at":1}`))
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/speech-to-text" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		postCount++
+		reader, err := r.MultipartReader()
+		if err != nil {
+			t.Fatalf("MultipartReader() error = %v", err)
+		}
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatalf("NextPart() error = %v", err)
+			}
+			if _, err := io.Copy(io.Discard, part); err != nil {
+				t.Fatalf("read multipart part: %v", err)
+			}
+		}
+		if postCount == 1 {
+			_, _ = w.Write([]byte(`{"language_code":"en","text":"Hello world.","words":[{"text":"Hello","start":1.2,"end":1.4,"type":"word"}],"transcription_id":"tx_123"}`))
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"detail":{"type":"invalid_request","code":"quota_exceeded","message":"quota exhausted","status":"quota_exceeded"}}`))
+	}))
 }
 
 func newTranscribeQuotaTestServer(t *testing.T) *httptest.Server {

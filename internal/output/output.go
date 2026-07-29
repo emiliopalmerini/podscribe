@@ -21,7 +21,10 @@ type ErrorInfo struct {
 	Message string `json:"message"`
 }
 
-var tokenLike = regexp.MustCompile(`(?i)(xi-api-key|api[_-]?key|authorization|token)(["':=\s]+)([^"',\s]+)`)
+var (
+	authorizationLike = regexp.MustCompile(`(?i)(authorization)(["':=\s]+)((?:bearer|basic)\s+)?([^"',\s]+)`)
+	tokenLike         = regexp.MustCompile(`(?i)(xi-api-key|api[_-]?key|token)(["':=\s]+)([^"',\s]+)`)
+)
 
 func JSONSuccess(w io.Writer, data any) error {
 	return writeJSON(w, Envelope{OK: true, Data: data})
@@ -51,7 +54,8 @@ func Redact(s string) string {
 	if s == "" {
 		return s
 	}
-	redacted := tokenLike.ReplaceAllString(s, `$1$2[REDACTED]`)
+	redacted := authorizationLike.ReplaceAllString(s, `$1$2$3[REDACTED]`)
+	redacted = tokenLike.ReplaceAllString(redacted, `$1$2[REDACTED]`)
 	if len(redacted) > 4096 {
 		return strings.TrimSpace(redacted[:4096]) + "..."
 	}

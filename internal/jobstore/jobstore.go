@@ -90,8 +90,8 @@ func Root() (string, error) {
 }
 
 func Path(jobKey string) (string, error) {
-	if strings.TrimSpace(jobKey) == "" {
-		return "", apperr.New(apperr.CodeInvalidInput, "job key cannot be empty")
+	if err := validateJobKey(jobKey); err != nil {
+		return "", err
 	}
 	root, err := Root()
 	if err != nil {
@@ -214,8 +214,8 @@ func canonicalAbs(path string) (string, error) {
 }
 
 func Save(record Record) (string, error) {
-	if strings.TrimSpace(record.JobKey) == "" {
-		return "", apperr.New(apperr.CodeInvalidInput, "job key cannot be empty")
+	if err := validateJobKey(record.JobKey); err != nil {
+		return "", err
 	}
 	root, err := Root()
 	if err != nil {
@@ -266,6 +266,22 @@ func Save(record Record) (string, error) {
 		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not save job cache to %s", path), err)
 	}
 	return path, nil
+}
+
+func validateJobKey(jobKey string) error {
+	if jobKey == "" {
+		return apperr.New(apperr.CodeInvalidInput, "job key cannot be empty")
+	}
+	if len(jobKey) > 128 {
+		return apperr.New(apperr.CodeInvalidInput, "job key is too long")
+	}
+	for _, r := range jobKey {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			continue
+		}
+		return apperr.New(apperr.CodeInvalidInput, "job key may contain only letters, digits, hyphens, and underscores")
+	}
+	return nil
 }
 
 func FileSHA256(path string) (string, error) {

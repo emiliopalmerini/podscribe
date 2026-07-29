@@ -78,3 +78,38 @@ func TestSaveWritesPrivateConfig(t *testing.T) {
 		t.Fatalf("config permissions = %o, want 0600", got)
 	}
 }
+
+func TestSaveAtomicallyReplacesAndTightensExistingConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path, err := Path()
+	if err != nil {
+		t.Fatalf("Path() error = %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("create config directory: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"api_key":`), 0o666); err != nil {
+		t.Fatalf("write incomplete config: %v", err)
+	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatalf("chmod incomplete config: %v", err)
+	}
+
+	if _, err := Save(Config{APIKey: "replacement", BaseURL: DefaultBaseURL}); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	cfg, _, found, err := Load()
+	if err != nil || !found {
+		t.Fatalf("Load() = %+v, %v, %v", cfg, found, err)
+	}
+	if cfg.APIKey != "replacement" || cfg.BaseURL != DefaultBaseURL {
+		t.Fatalf("config = %+v", cfg)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("config permissions = %o, want 0600", got)
+	}
+}

@@ -42,6 +42,28 @@ func TestJobKeyUsesUserNamespaceNotAPIKey(t *testing.T) {
 	}
 }
 
+func TestPathRejectsUnsafeJobKeys(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	for _, jobKey := range []string{
+		"../outside",
+		`..\outside`,
+		"nested/job",
+		"job key",
+		"job.json",
+	} {
+		t.Run(jobKey, func(t *testing.T) {
+			if _, err := Path(jobKey); err == nil {
+				t.Fatalf("Path(%q) error = nil, want invalid job key", jobKey)
+			}
+		})
+	}
+
+	if _, err := Path("subtitle-cache_123"); err != nil {
+		t.Fatalf("Path(valid key) error = %v", err)
+	}
+}
+
 func TestRequestHashNormalizesKeytermOrder(t *testing.T) {
 	base := RemoteRequest{
 		Model:                 "scribe_v2",

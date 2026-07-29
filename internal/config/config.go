@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
+	"github.com/emiliopalmerini/podscribe/internal/filewrite"
 )
 
 const (
@@ -70,7 +71,7 @@ func Save(cfg Config) (string, error) {
 		return "", apperr.Wrap(apperr.CodeConfig, "could not encode config", err)
 	}
 	b = append(b, '\n')
-	if err := os.WriteFile(path, b, 0o600); err != nil {
+	if err := filewrite.WriteAtomic(path, b, 0o600, true); err != nil {
 		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write config at %s", path), err)
 	}
 	return path, nil

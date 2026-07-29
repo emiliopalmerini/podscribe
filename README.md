@@ -51,13 +51,23 @@ podscribe transcribe episode.mp3
 podscribe transcribe episode.mp4
 ```
 
-By default, `podscribe` writes `episode.transcript.md` next to the source file and refuses to overwrite existing files unless `--force` is set.
+By default, `podscribe` writes `episode.transcript.md` next to the source file and refuses to overwrite existing files unless `--overwrite` is set. Output paths are validated before upload so they cannot replace source media or alias another requested output.
 
 For common video extensions such as `.mp4`, `.mov`, `.mkv`, and `.webm`, `podscribe` extracts the first audio stream to a temporary `.m4a` and uploads only that audio to ElevenLabs. It first tries `ffmpeg` stream copy to avoid re-encoding, then falls back to AAC if the source audio cannot be copied into `.m4a`. The transcript metadata, cache record, subtitles, and locate lookups still use the original video path.
 
-Human-readable runs print upload progress to stderr, then keep reporting that the command is waiting for the ElevenLabs transcript response if server-side processing takes a while.
+Human-readable runs print upload progress to stderr, then keep reporting that the command is waiting for the ElevenLabs transcript response if server-side processing takes a while. Pass `--quiet` to suppress progress and non-error diagnostics.
 
-Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical source media, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, `--subtitles`, subtitle output flags, and `--speaker-name` can re-render from the cached raw transcript without a new ElevenLabs request. Pass `--force` to bypass the cache and submit a new request.
+Completed transcription results are cached in `~/.podscribe/jobs/v1` and automatically reused for identical source media, ElevenLabs user, base URL, and remote transcription options. Local-only options such as `--out`, `--raw-out`, `--timestamps`, `--subtitles`, subtitle output flags, and `--speaker-name` can re-render from the cached normalized transcript without a new ElevenLabs request. Pass `--overwrite` to replace local output files while reusing the cache. Pass `--retranscribe` to bypass a completed cache and explicitly submit a new paid request. If that replacement request fails, the previous completed cache remains available.
+
+Write the Markdown transcript to stdout for a pipeline:
+
+```bash
+podscribe transcribe episode.mp3 --out - > episode.transcript.md
+curl -fsS https://example.test/episode.mp3 |
+  podscribe transcribe - --input-name episode.mp3 --out - > episode.transcript.md
+```
+
+`--out -` cannot be combined with `--json` because both modes own stdout. Media stdin requires `--input-name` so file type and output naming remain explicit. The input is spooled once to a private temporary file, allowing content hashing, cache lookup, retries, and `ffmpeg` preprocessing to use identical bytes.
 
 Pass `--timestamps` to prefix transcript blocks with `[hh:mm:ss]` timestamps.
 
@@ -114,7 +124,7 @@ podscribe transcribe \
 
 In mixdown mode, track names are used as default diarization speaker names, and you can override them with `--speaker-name` or `--speaker-names-file`. Mixdown mode uploads normal single-audio transcription without ElevenLabs multichannel fields and supports two to thirty-two tracks.
 
-Save the raw ElevenLabs JSON alongside the Markdown:
+Save the normalized ElevenLabs transcript JSON alongside the Markdown:
 
 ```bash
 podscribe transcribe episode.mp3 --raw-out episode.elevenlabs.json
@@ -156,12 +166,24 @@ podscribe transcripts import-webhook payload.json \
   --raw-out episode.elevenlabs.json
 ```
 
-Fetch or delete stored transcripts:
+Fetch or delete remote ElevenLabs transcripts:
 
 ```bash
 podscribe transcripts get <transcription-id> --out transcript.json
+podscribe transcripts get <transcription-id> --out transcript.json --overwrite
 podscribe transcripts delete <transcription-id> --yes
 ```
+
+Render normalized transcript JSON as a Unix filter without authentication or local cache state:
+
+```bash
+podscribe transcripts get <transcription-id> |
+  podscribe render markdown --source-file episode.mp3 > episode.transcript.md
+podscribe render srt < transcript.json > episode.srt
+podscribe render vtt transcript.json > episode.vtt
+```
+
+The `render` commands read stdin when no file or `-` is given and write only the rendered artifact to stdout. They cannot be combined with `--json`.
 
 Locate selected transcript text in the cached word timings:
 
@@ -189,6 +211,13 @@ podscribe request get /v1/models
 
 Pass `--json` to keep stdout machine-readable. Progress and diagnostics go to stderr.
 
+For JSON pipelines, enable the shell's `pipefail` option so a nonzero `podscribe` status is not hidden by a successful downstream command:
+
+```bash
+set -o pipefail
+podscribe --json doctor --strict | jq .
+```
+
 Success:
 
 ```json
@@ -213,6 +242,8 @@ Error:
 ```
 
 Secrets are redacted from error messages.
+
+`doctor` is informational by default. Pass `doctor --strict` to return nonzero when authentication is missing or the remote API check fails. Invalid input exits with status 2, SIGINT with 130, SIGTERM with 143, and other failures with 1.
 
 ## Markdown Output
 
