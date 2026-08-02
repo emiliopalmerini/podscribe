@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -178,27 +177,27 @@ func (c *Client) sdkRetryConfig() el.RetryConfig {
 	}
 }
 
-func OpenTranscriptFile(path string) (*el.File, func() error, int64, error) {
-	file, size, err := openAudioFile(path)
+func OpenTranscriptFile(path, uploadName string) (*el.File, func() error, int64, error) {
+	file, size, err := openMediaFile(path)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	return &el.File{
-		Name:      filepath.Base(path),
+		Name:      uploadName,
 		Reader:    file,
 		SizeBytes: size,
 	}, file.Close, size, nil
 }
 
-func openAudioFile(path string) (*os.File, int64, error) {
+func openMediaFile(path string) (*os.File, int64, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not open audio file %s", path), err)
+		return nil, 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not open media file %s", path), err)
 	}
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return nil, 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not inspect audio file %s", path), err)
+		return nil, 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not inspect media file %s", path), err)
 	}
 	return file, info.Size(), nil
 }

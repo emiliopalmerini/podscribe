@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,14 +15,11 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
-	"github.com/emiliopalmerini/podscribe/internal/audioextract"
-	"github.com/emiliopalmerini/podscribe/internal/audiomerge"
 	"github.com/emiliopalmerini/podscribe/internal/config"
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
 	"github.com/emiliopalmerini/podscribe/internal/filewrite"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 	"github.com/emiliopalmerini/podscribe/internal/locate"
-	"github.com/emiliopalmerini/podscribe/internal/mediaclip"
 	"github.com/emiliopalmerini/podscribe/internal/output"
 	"github.com/emiliopalmerini/podscribe/internal/render"
 	"github.com/emiliopalmerini/podscribe/internal/transcription"
@@ -105,8 +101,8 @@ func newRootCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	cmd.AddCommand(newInitCommand(opts))
 	cmd.AddCommand(newDoctorCommand(ctx, opts))
 	cmd.AddCommand(newTranscribeCommand(ctx, opts))
+	cmd.AddCommand(newSubmitCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptsCommand(ctx, opts))
-	cmd.AddCommand(newRenderCommand(opts))
 	cmd.AddCommand(newRequestCommand(ctx, opts))
 	return cmd
 }
@@ -262,28 +258,45 @@ func printDoctor(w io.Writer, data map[string]any) {
 func newTranscribeCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	var flags transcribeFlags
 	cmd := &cobra.Command{
-		Use:   "transcribe <audio-or-video-file|->|--track <name=audio-file>",
-		Short: "Transcribe local podcast audio or video",
+		Use:   "transcribe <media-file|->",
+		Short: "Transcribe prepared media to normalized transcript JSON",
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(flags.tracks) > 0 {
-				if len(args) != 0 {
-					return apperr.New(apperr.CodeInvalidInput, "do not provide an audio file when using --track")
-				}
-				return nil
-			}
 			if len(args) != 1 {
-				return apperr.New(apperr.CodeInvalidInput, "provide exactly one audio or video file")
+				return apperr.New(apperr.CodeInvalidInput, "provide exactly one prepared media file or - for stdin")
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			audioPath := ""
-			if len(args) > 0 {
-				audioPath = args[0]
-			}
-			return runTranscribe(ctx, opts, flags, audioPath)
+			return runTranscribe(ctx, opts, flags, args[0], false)
 		},
 	}
+	bindTranscriptionFlags(cmd, &flags, true)
+	cmd.Flags().StringVar(&flags.out, "out", "-", "write normalized transcript JSON to this file or - for stdout")
+	cmd.Flags().BoolVar(&flags.overwrite, "overwrite", false, "overwrite an existing --out file")
+	return cmd
+}
+
+func newSubmitCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
+	var flags transcribeFlags
+	cmd := &cobra.Command{
+		Use:   "submit <media-file|->",
+		Short: "Submit prepared media to an ElevenLabs webhook",
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) != 1 {
+				return apperr.New(apperr.CodeInvalidInput, "provide exactly one prepared media file or - for stdin")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTranscribe(ctx, opts, flags, args[0], true)
+		},
+	}
+	bindTranscriptionFlags(cmd, &flags, false)
+	cmd.Flags().StringVar(&flags.webhookID, "webhook-id", "", "specific ElevenLabs webhook ID")
+	return cmd
+}
+
+func bindTranscriptionFlags(cmd *cobra.Command, flags *transcribeFlags, allowMultiChannel bool) {
 	cmd.Flags().StringVar(&flags.model, "model", "scribe_v2", "ElevenLabs speech-to-text model")
 	cmd.Flags().StringVar(&flags.language, "language", "", "optional ISO-639 language code")
 	cmd.Flags().BoolVar(&flags.diarize, "diarize", false, "annotate speaker turns")
@@ -292,24 +305,14 @@ func newTranscribeCommand(ctx context.Context, opts *rootOptions) *cobra.Command
 	cmd.Flags().StringVar(&flags.speakerNamesFile, "speaker-names-file", "", "file with one speaker display name per line")
 	cmd.Flags().StringArrayVar(&flags.keyterms, "keyterm", nil, "custom vocabulary term; repeatable")
 	cmd.Flags().StringVar(&flags.keytermsFile, "keyterms-file", "", "file with one keyterm per line")
-	cmd.Flags().StringArrayVar(&flags.tracks, "track", nil, "speaker track as name=audio-file; repeatable for multichannel upload")
-	cmd.Flags().StringArrayVar(&flags.trackOffsets, "track-offset", nil, "speaker track offset as name=duration, for example Guest=1.42s or Guest=-500ms")
-	cmd.Flags().BoolVar(&flags.trackMixdown, "track-mixdown", false, "mix --track inputs into one audio file instead of preserving separate channels")
 	cmd.Flags().StringVar(&flags.inputName, "input-name", "", "filename with extension for media read from stdin")
 	cmd.Flags().BoolVar(&flags.clean, "clean", false, "remove fillers and non-speech artifacts where supported")
 	cmd.Flags().BoolVar(&flags.noAudioEvents, "no-audio-events", false, "disable audio event tags such as laughter")
-	cmd.Flags().BoolVar(&flags.timestamps, "timestamps", false, "include timestamps in Markdown transcript blocks")
-	cmd.Flags().StringVar(&flags.out, "out", "", "Markdown output path")
-	cmd.Flags().StringVar(&flags.rawOut, "raw-out", "", "optional normalized ElevenLabs transcript JSON output path")
-	cmd.Flags().BoolVar(&flags.subtitles, "subtitles", false, "write subtitle sidecar files from word timings")
-	cmd.Flags().StringVar(&flags.subtitleFormat, "subtitle-format", subtitleFormatBoth, "subtitle format: srt, vtt, or both")
-	cmd.Flags().StringVar(&flags.subtitleOut, "subtitle-out", "", "write one subtitle file to this path; requires --subtitle-format srt or vtt")
-	cmd.Flags().StringVar(&flags.subtitleOutDir, "subtitle-out-dir", "", "directory for generated subtitle sidecar files")
-	cmd.Flags().BoolVar(&flags.overwrite, "overwrite", false, "overwrite existing output files without bypassing the transcript cache")
+	if allowMultiChannel {
+		cmd.Flags().BoolVar(&flags.multiChannel, "multi-channel", false, "transcribe prepared multichannel media with combined channel output")
+	}
+	cmd.Flags().StringVar(&flags.fileFormat, "file-format", "other", "input format: other or pcm_s16le_16")
 	cmd.Flags().BoolVar(&flags.retranscribe, "retranscribe", false, "bypass a completed transcript cache and submit a new request")
-	cmd.Flags().BoolVar(&flags.webhook, "webhook", false, "submit transcription asynchronously and wait for webhook import")
-	cmd.Flags().StringVar(&flags.webhookID, "webhook-id", "", "specific ElevenLabs webhook ID to use with --webhook")
-	return cmd
 }
 
 const subtitleFormatBoth = "both"
@@ -323,45 +326,60 @@ type transcribeFlags struct {
 	speakerNamesFile string
 	keyterms         []string
 	keytermsFile     string
-	tracks           []string
-	trackOffsets     []string
-	trackMixdown     bool
 	inputName        string
 	clean            bool
 	noAudioEvents    bool
-	timestamps       bool
+	multiChannel     bool
+	fileFormat       string
 	out              string
-	rawOut           string
-	subtitles        bool
-	subtitleFormat   string
-	subtitleOut      string
-	subtitleOutDir   string
 	overwrite        bool
 	retranscribe     bool
-	webhook          bool
 	webhookID        string
 }
 
 type transcribeInput struct {
-	SourcePath        string
-	RecordSourcePath  string
-	SourceLabel       string
-	RenderSourceFile  string
-	TitleSourcePath   string
-	DefaultOutputPath string
-	UploadPath        string
-	UploadSize        int64
-	AudioHash         string
-	Video             bool
-	MultiChannel      bool
-	TrackMixdown      bool
-	Tracks            []audiomerge.Track
-	SpeakerNames      []string
+	Path             string
+	UploadName       string
+	RecordSourcePath string
+	SourceLabel      string
+	Size             int64
+	MediaHash        string
 }
 
-func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags, audioPath string) error {
+func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags, mediaPath string, submit bool) error {
 	if err := validateTranscribeFlags(flags); err != nil {
 		return err
+	}
+	if !submit && opts.json {
+		return apperr.New(apperr.CodeInvalidInput, "transcribe writes transcript JSON directly and cannot be used with --json")
+	}
+	stdinInput := mediaPath == "-"
+	if !stdinInput && strings.TrimSpace(flags.inputName) != "" {
+		return apperr.New(apperr.CodeInvalidInput, "--input-name requires media input from stdin")
+	}
+	uploadName := filepath.Base(mediaPath)
+	if stdinInput {
+		var err error
+		uploadName, err = validateStdinInputName(flags.inputName)
+		if err != nil {
+			return err
+		}
+	}
+	if !submit {
+		flags.out = strings.TrimSpace(flags.out)
+		if flags.out == "" {
+			flags.out = "-"
+		}
+		if flags.out != "-" {
+			if err := ensureWritableTargetWithFlag(flags.out, flags.overwrite, "--overwrite"); err != nil {
+				return err
+			}
+			if !stdinInput {
+				if err := validateTranscribePath(mediaPath, flags.out); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	keyterms, err := collectKeyterms(flags.keyterms, flags.keytermsFile)
 	if err != nil {
@@ -370,71 +388,17 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	if err := validateKeyterms(keyterms); err != nil {
 		return err
 	}
-	stdinInput := audioPath == "-"
-	if !stdinInput && strings.TrimSpace(flags.inputName) != "" {
-		return apperr.New(apperr.CodeInvalidInput, "--input-name requires media input from stdin")
-	}
-	inputName := ""
-	if stdinInput {
-		inputName, err = validateStdinInputName(flags.inputName)
-		if err != nil {
-			return err
-		}
-		audioPath, err = spoolMediaInput(opts.in, inputName)
-		if err != nil {
-			return err
-		}
-		defer os.Remove(audioPath)
-	}
-	input, err := resolveTranscribeInput(flags, audioPath)
+	speakerNames, err := collectSpeakerNames(flags.speakerNames, flags.speakerNamesFile)
 	if err != nil {
 		return err
 	}
-	if stdinInput {
-		input.RecordSourcePath = ""
-		input.SourceLabel = inputName
-		input.RenderSourceFile = inputName
-		input.TitleSourcePath = inputName
-		input.DefaultOutputPath = defaultTranscriptPath(inputName)
-		input.Video = isVideoPath(inputName)
+	if err := validateSpeakerNames(speakerNames, flags.speakers); err != nil {
+		return err
 	}
-	speakerNames := input.SpeakerNames
 	speakers := flags.speakers
 	diarize := flags.diarize || speakers > 0 || len(speakerNames) > 0
-	if input.MultiChannel {
-		speakers = 0
-		diarize = false
-	} else if speakers == 0 && len(speakerNames) > 0 {
+	if speakers == 0 && len(speakerNames) > 0 {
 		speakers = len(speakerNames)
-	}
-
-	outPath := flags.out
-	if outPath == "" {
-		outPath = input.DefaultOutputPath
-	}
-	stdoutOutput := strings.TrimSpace(outPath) == "-"
-	if stdoutOutput && opts.json {
-		return apperr.New(apperr.CodeInvalidInput, "--out - writes Markdown directly to stdout and cannot be used with --json")
-	}
-	if !stdoutOutput {
-		if err := ensureWritableTargetWithFlag(outPath, flags.overwrite, "--overwrite"); err != nil {
-			return err
-		}
-	}
-	if flags.rawOut != "" {
-		if err := ensureWritableTargetWithFlag(flags.rawOut, flags.overwrite, "--overwrite"); err != nil {
-			return err
-		}
-	}
-	subtitleTargets, err := transcribeSubtitleTargets(flags, input.TitleSourcePath)
-	if err != nil {
-		return err
-	}
-	if err := ensureWritableSubtitleTargetsWithFlag(subtitleTargets, flags.overwrite, "--overwrite"); err != nil {
-		return err
-	}
-	if err := validateTranscribePaths(input, outPath, flags.rawOut, subtitleTargets); err != nil {
-		return err
 	}
 
 	rt, err := config.Resolve(opts.apiKey, opts.baseURL)
@@ -450,13 +414,49 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		fmt.Fprintln(opts.errOut, "Warning: could not resolve ElevenLabs user_id; using API-key hash namespace for cache.")
 	}
 
-	audioHash := input.AudioHash
-	remoteReq := buildRemoteRequest(flags, keyterms, diarize, speakers, input.MultiChannel)
+	var input transcribeInput
+	if stdinInput {
+		var spoolSize int64
+		mediaPath, spoolSize, err = spoolMediaInput(opts.in, uploadName)
+		if err == nil {
+			defer os.Remove(mediaPath)
+			input = transcribeInput{
+				Path:        mediaPath,
+				UploadName:  uploadName,
+				SourceLabel: uploadName,
+				Size:        spoolSize,
+			}
+		}
+	} else {
+		input, err = resolveTranscribeInput(mediaPath, uploadName)
+	}
+	if err != nil {
+		return err
+	}
+	transcriptFile, closeTranscriptFile, openedSize, err := elclient.OpenTranscriptFile(input.Path, input.UploadName)
+	if err != nil {
+		return err
+	}
+	defer closeTranscriptFile()
+	if openedSize == 0 {
+		return apperr.New(apperr.CodeInvalidInput, "media file is empty")
+	}
+	seeker, ok := transcriptFile.Reader.(io.ReadSeeker)
+	if !ok {
+		return apperr.New(apperr.CodeUnexpected, "prepared media input is not seekable")
+	}
+	input.Size = openedSize
+	input.MediaHash, err = jobstore.ReadSeekerSHA256(seeker)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not hash media file %s", input.SourceLabel), err)
+	}
+
+	remoteReq := buildRemoteRequest(flags, keyterms, diarize, speakers, input.UploadName)
 	requestHash, err := jobstore.RequestHash(remoteReq)
 	if err != nil {
 		return err
 	}
-	jobKey, err := jobstore.JobKey(rt.BaseURL, accountNamespace, audioHash, requestHash)
+	jobKey, err := jobstore.JobKey(rt.BaseURL, accountNamespace, input.MediaHash, requestHash)
 	if err != nil {
 		return err
 	}
@@ -464,7 +464,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	if err != nil {
 		return err
 	}
-	renderReq := buildRenderRequest(input.TitleSourcePath, input.RenderSourceFile, flags, diarize || input.MultiChannel, speakerNames)
+	renderReq := buildRenderRequest(input.UploadName, flags, diarize || flags.multiChannel, speakerNames)
 
 	var previousCompleted *jobstore.Record
 	if record, found, err := jobstore.Load(jobKey); err != nil {
@@ -472,11 +472,18 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	} else if found && !flags.retranscribe {
 		switch record.Status {
 		case jobstore.StatusCompleted:
-			transcript, raw, err := transcriptFromRaw(record.RawResponse, cachePath)
+			if submit {
+				return writeCachedSubmission(opts, record, cachePath, accountNamespace, namespaceSource)
+			}
+			transcript, _, err := transcriptFromRaw(record.RawResponse, cachePath)
 			if err != nil {
 				return err
 			}
-			return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, subtitleTargets, transcribeOutputMeta{
+			raw, err := transcriptJSON(transcript)
+			if err != nil {
+				return err
+			}
+			return writeTranscriptJSON(opts, flags, raw, transcribeOutputMeta{
 				JobKey:                 jobKey,
 				AccountNamespace:       accountNamespace,
 				AccountNamespaceSource: namespaceSource,
@@ -492,75 +499,11 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		previousCompleted = &completed
 	}
 
-	uploadPath := input.UploadPath
-	audioSize := input.UploadSize
-	if len(input.Tracks) > 0 {
-		var tempPath string
-		var mergeResult audiomerge.Result
-		if input.TrackMixdown {
-			if opts.diagnosticsEnabled() {
-				writeTrackMixdownMap(opts.errOut, input.Tracks)
-				fmt.Fprintln(opts.errOut, "Mixing tracks down into temporary audio...")
-			}
-			tempPath, err = audiomerge.TempMixdownOutputPath()
-			if err != nil {
-				return err
-			}
-			mergeResult, err = audiomerge.Mixdown(ctx, audiomerge.Request{Tracks: input.Tracks, OutputPath: tempPath})
-		} else {
-			if opts.diagnosticsEnabled() {
-				writeTrackMap(opts.errOut, input.Tracks)
-				fmt.Fprintln(opts.errOut, "Merging tracks into temporary multichannel audio...")
-			}
-			tempPath, err = audiomerge.TempOutputPath()
-			if err != nil {
-				return err
-			}
-			mergeResult, err = audiomerge.Merge(ctx, audiomerge.Request{Tracks: input.Tracks, OutputPath: tempPath})
-		}
-		if err != nil {
-			return err
-		}
-		defer os.Remove(tempPath)
-		uploadPath = mergeResult.Path
-		audioSize = mergeResult.Size
-		if opts.diagnosticsEnabled() {
-			if input.TrackMixdown {
-				fmt.Fprintf(opts.errOut, "Mixed down %d tracks into %s (%s).\n", len(input.Tracks), uploadPath, formatBytes(audioSize))
-			} else {
-				fmt.Fprintf(opts.errOut, "Merged %d tracks into %s (%s).\n", len(input.Tracks), uploadPath, formatBytes(audioSize))
-			}
-		}
-	} else if input.Video {
-		if opts.diagnosticsEnabled() {
-			fmt.Fprintf(opts.errOut, "Extracting audio from video %s...\n", input.SourcePath)
-		}
-		tempPath, err := audioextract.TempOutputPath()
-		if err != nil {
-			return err
-		}
-		extractResult, err := audioextract.Extract(ctx, audioextract.Request{SourcePath: input.SourcePath, OutputPath: tempPath})
-		if err != nil {
-			_ = os.Remove(tempPath)
-			return err
-		}
-		defer os.Remove(tempPath)
-		uploadPath = extractResult.Path
-		audioSize = extractResult.Size
-		if opts.diagnosticsEnabled() {
-			mode := "Copied"
-			if extractResult.Transcoded {
-				mode = "Transcoded"
-			}
-			fmt.Fprintf(opts.errOut, "%s video audio into %s (%s).\n", mode, uploadPath, formatBytes(audioSize))
-		}
+	recordRawOutPath := ""
+	if !submit && flags.out != "-" {
+		recordRawOutPath = flags.out
 	}
-
-	recordOutPath := outPath
-	if stdoutOutput {
-		recordOutPath = ""
-	}
-	record := newJobRecord(jobKey, accountNamespace, rt.BaseURL, audioHash, requestHash, remoteReq, renderReq, input.RecordSourcePath, recordOutPath, flags.rawOut, jobstoreInputTracks(input.Tracks))
+	record := newJobRecord(jobKey, accountNamespace, rt.BaseURL, input.MediaHash, requestHash, remoteReq, renderReq, input.RecordSourcePath, recordRawOutPath)
 	if previousCompleted == nil {
 		cachePath, err = jobstore.Save(record)
 		if err != nil {
@@ -568,27 +511,15 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		}
 	}
 
-	transcriptFile, closeTranscriptFile, _, err := elclient.OpenTranscriptFile(uploadPath)
-	if err != nil {
-		if previousCompleted == nil && shouldRecordTranscribeFailure(err) {
-			_, _ = saveFailedJob(record, err)
-		}
-		return err
-	}
-	defer closeTranscriptFile()
+	transcribeReq := buildTranscriptRequest(transcriptFile, flags, keyterms, diarize, speakers)
 
-	transcribeReq := buildTranscriptRequest(transcriptFile, flags, keyterms, diarize, speakers, input.MultiChannel)
-	if input.MultiChannel {
-		transcribeReq.MultichannelOutputStyle = "combined"
-	}
-
-	if flags.webhook {
+	if submit {
 		transcribeReq.WebhookID = flags.webhookID
 		transcribeReq.WebhookMetadata = map[string]any{
 			"podscribe_job_key":           jobKey,
 			"podscribe_account_namespace": accountNamespace,
 		}
-		return submitWebhookTranscription(ctx, opts, client, uploadPath, transcribeReq, audioSize, record, previousCompleted, transcribeOutputMeta{
+		return submitWebhookTranscription(ctx, opts, client, input.SourceLabel, transcribeReq, input.Size, record, previousCompleted, transcribeOutputMeta{
 			JobKey:                 jobKey,
 			AccountNamespace:       accountNamespace,
 			AccountNamespaceSource: namespaceSource,
@@ -600,7 +531,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 
 	var progress *transcribeProgressPrinter
 	if opts.diagnosticsEnabled() {
-		fmt.Fprintf(opts.errOut, "Uploading %s (%s) to ElevenLabs...\n", uploadPath, formatBytes(audioSize))
+		fmt.Fprintf(opts.errOut, "Uploading %s (%s) to ElevenLabs...\n", input.SourceLabel, formatBytes(input.Size))
 		progress = newTranscribeProgressPrinter(opts.errOut)
 	}
 	transcribeReq.OnUploadProgress = progressCallback(progress)
@@ -628,7 +559,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	if err != nil {
 		return err
 	}
-	return writeTranscriptOutputs(opts, flags, input.SourceLabel, outPath, transcript, raw, renderReq, subtitleTargets, transcribeOutputMeta{
+	return writeTranscriptJSON(opts, flags, raw, transcribeOutputMeta{
 		JobKey:                 jobKey,
 		AccountNamespace:       accountNamespace,
 		AccountNamespaceSource: namespaceSource,
@@ -655,16 +586,17 @@ func resolveAccountNamespace(ctx context.Context, provider transcription.Provide
 	if err == nil {
 		return jobstore.UserNamespace(userID), "user", nil
 	}
-	if apperr.Code(err) == apperr.CodeConfig {
+	if code := apperr.Code(err); code == apperr.CodeConfig || code == apperr.CodeAuth {
 		return "", "", err
 	}
 	return jobstore.APIKeyNamespace(apiKey), "api_key_hash", nil
 }
 
-func buildTranscriptRequest(file *sdk.File, flags transcribeFlags, keyterms []string, diarize bool, speakers int, multiChannel bool) sdk.CreateTranscriptRequest {
+func buildTranscriptRequest(file *sdk.File, flags transcribeFlags, keyterms []string, diarize bool, speakers int) sdk.CreateTranscriptRequest {
 	req := sdk.CreateTranscriptRequest{
 		File:                  file,
 		ModelID:               flags.model,
+		FileFormat:            flags.fileFormat,
 		LanguageCode:          flags.language,
 		NumSpeakers:           speakers,
 		Keyterms:              append([]string(nil), keyterms...),
@@ -677,89 +609,36 @@ func buildTranscriptRequest(file *sdk.File, flags transcribeFlags, keyterms []st
 	if flags.clean {
 		req.NoVerbatim = boolPtr(true)
 	}
-	if multiChannel {
+	if flags.multiChannel {
 		req.UseMultiChannel = boolPtr(true)
+		req.MultichannelOutputStyle = "combined"
 	}
 	return req
 }
 
-func resolveTranscribeInput(flags transcribeFlags, audioPath string) (transcribeInput, error) {
-	if len(flags.tracks) == 0 {
-		audioSize, err := validateAudioPath(audioPath)
-		if err != nil {
-			return transcribeInput{}, err
-		}
-		speakerNames, err := collectSpeakerNames(flags.speakerNames, flags.speakerNamesFile)
-		if err != nil {
-			return transcribeInput{}, err
-		}
-		if err := validateSpeakerNames(speakerNames, flags.speakers); err != nil {
-			return transcribeInput{}, err
-		}
-		audioHash, err := jobstore.FileSHA256(audioPath)
-		if err != nil {
-			return transcribeInput{}, err
-		}
-		return transcribeInput{
-			SourcePath:        audioPath,
-			RecordSourcePath:  audioPath,
-			SourceLabel:       audioPath,
-			RenderSourceFile:  filepath.Base(audioPath),
-			TitleSourcePath:   audioPath,
-			DefaultOutputPath: defaultTranscriptPath(audioPath),
-			UploadPath:        audioPath,
-			UploadSize:        audioSize,
-			AudioHash:         audioHash,
-			Video:             isVideoPath(audioPath),
-			SpeakerNames:      speakerNames,
-		}, nil
-	}
-
-	tracks, err := collectTracks(flags.tracks, flags.trackOffsets, flags.trackMixdown)
+func resolveTranscribeInput(mediaPath, uploadName string) (transcribeInput, error) {
+	size, err := validateMediaPath(mediaPath)
 	if err != nil {
 		return transcribeInput{}, err
-	}
-	var audioHash string
-	if flags.trackMixdown {
-		audioHash, err = audiomerge.MixdownContentHash(tracks)
-	} else {
-		audioHash, err = audiomerge.ContentHash(tracks)
-	}
-	if err != nil {
-		return transcribeInput{}, err
-	}
-	speakerNames := trackNames(tracks)
-	if flags.trackMixdown && (len(flags.speakerNames) > 0 || flags.speakerNamesFile != "") {
-		speakerNames, err = collectSpeakerNames(flags.speakerNames, flags.speakerNamesFile)
-		if err != nil {
-			return transcribeInput{}, err
-		}
-	}
-	if flags.trackMixdown {
-		if err := validateSpeakerNames(speakerNames, flags.speakers); err != nil {
-			return transcribeInput{}, err
-		}
 	}
 	return transcribeInput{
-		SourceLabel:       trackSourceLabel(tracks),
-		RenderSourceFile:  trackSourceLabel(tracks),
-		TitleSourcePath:   tracks[0].Path,
-		DefaultOutputPath: defaultTranscriptPath(tracks[0].Path),
-		AudioHash:         audioHash,
-		MultiChannel:      !flags.trackMixdown,
-		TrackMixdown:      flags.trackMixdown,
-		Tracks:            tracks,
-		SpeakerNames:      speakerNames,
+		Path:             mediaPath,
+		UploadName:       uploadName,
+		RecordSourcePath: mediaPath,
+		SourceLabel:      mediaPath,
+		Size:             size,
 	}, nil
 }
 
-func buildRemoteRequest(flags transcribeFlags, keyterms []string, diarize bool, speakers int, multiChannel bool) jobstore.RemoteRequest {
+func buildRemoteRequest(flags transcribeFlags, keyterms []string, diarize bool, speakers int, uploadName string) jobstore.RemoteRequest {
 	style := ""
-	if multiChannel {
+	if flags.multiChannel {
 		style = "combined"
 	}
 	return jobstore.RemoteRequest{
 		Model:                   flags.model,
+		FileFormat:              flags.fileFormat,
+		UploadName:              uploadName,
 		Language:                strings.TrimSpace(flags.language),
 		Diarize:                 diarize,
 		Speakers:                speakers,
@@ -767,24 +646,23 @@ func buildRemoteRequest(flags transcribeFlags, keyterms []string, diarize bool, 
 		Clean:                   flags.clean,
 		TagAudioEvents:          !flags.noAudioEvents,
 		TimestampsGranularity:   "word",
-		UseMultiChannel:         multiChannel,
+		UseMultiChannel:         flags.multiChannel,
 		MultichannelOutputStyle: style,
 	}
 }
 
-func buildRenderRequest(titleSourcePath, sourceFile string, flags transcribeFlags, diarize bool, speakerNames []string) jobstore.RenderRequest {
-	title := strings.TrimSuffix(filepath.Base(titleSourcePath), filepath.Ext(titleSourcePath))
+func buildRenderRequest(uploadName string, flags transcribeFlags, diarize bool, speakerNames []string) jobstore.RenderRequest {
+	title := strings.TrimSuffix(uploadName, filepath.Ext(uploadName))
 	return jobstore.RenderRequest{
 		Title:        title,
-		SourceFile:   sourceFile,
+		SourceFile:   uploadName,
 		Model:        flags.model,
 		Diarized:     diarize,
-		Timestamps:   flags.timestamps,
 		SpeakerNames: append([]string(nil), speakerNames...),
 	}
 }
 
-func newJobRecord(jobKey, accountNamespace, baseURL, audioHash, requestHash string, remoteReq jobstore.RemoteRequest, renderReq jobstore.RenderRequest, sourcePath, outPath, rawOutPath string, inputTracks []jobstore.InputTrack) jobstore.Record {
+func newJobRecord(jobKey, accountNamespace, baseURL, mediaHash, requestHash string, remoteReq jobstore.RemoteRequest, renderReq jobstore.RenderRequest, sourcePath, rawOutPath string) jobstore.Record {
 	now := time.Now().UTC()
 	return jobstore.Record{
 		SchemaVersion:    jobstore.SchemaVersion,
@@ -792,133 +670,22 @@ func newJobRecord(jobKey, accountNamespace, baseURL, audioHash, requestHash stri
 		Status:           jobstore.StatusPending,
 		AccountNamespace: accountNamespace,
 		BaseURL:          strings.TrimRight(baseURL, "/"),
-		AudioSHA256:      audioHash,
+		AudioSHA256:      mediaHash,
 		RequestHash:      requestHash,
+		InputContract:    jobstore.PreparedMediaInputContract,
 		RemoteRequest:    remoteReq,
 		RenderRequest:    renderReq,
 		SourcePath:       sourcePath,
-		OutputPath:       outPath,
 		RawOutputPath:    rawOutPath,
-		InputTracks:      inputTracks,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
 }
 
-func collectTracks(trackSpecs, offsetSpecs []string, mixdown bool) ([]audiomerge.Track, error) {
-	tracks := make([]audiomerge.Track, 0, len(trackSpecs))
-	for _, spec := range trackSpecs {
-		name, path, ok := strings.Cut(spec, "=")
-		if !ok {
-			return nil, apperr.New(apperr.CodeInvalidInput, "--track must use name=audio-file")
-		}
-		tracks = append(tracks, audiomerge.Track{Name: strings.TrimSpace(name), Path: strings.TrimSpace(path)})
-	}
-
-	offsets := map[string]time.Duration{}
-	for _, spec := range offsetSpecs {
-		name, raw, ok := strings.Cut(spec, "=")
-		if !ok {
-			return nil, apperr.New(apperr.CodeInvalidInput, "--track-offset must use name=duration")
-		}
-		name = strings.TrimSpace(name)
-		if name == "" {
-			return nil, apperr.New(apperr.CodeInvalidInput, "--track-offset speaker name cannot be empty")
-		}
-		if _, exists := offsets[name]; exists {
-			return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("duplicate --track-offset for %q", name))
-		}
-		offset, err := parseTrackOffset(raw)
-		if err != nil {
-			return nil, err
-		}
-		offsets[name] = offset
-	}
-
-	seen := map[string]struct{}{}
-	for i := range tracks {
-		if _, ok := seen[tracks[i].Name]; ok {
-			return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("duplicate --track speaker name %q", tracks[i].Name))
-		}
-		seen[tracks[i].Name] = struct{}{}
-		if offset, ok := offsets[tracks[i].Name]; ok {
-			tracks[i].Offset = offset
-			delete(offsets, tracks[i].Name)
-		}
-	}
-	for name := range offsets {
-		return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("--track-offset references unknown track %q", name))
-	}
-	if mixdown {
-		return audiomerge.ValidateMixdownTracks(tracks)
-	}
-	return audiomerge.ValidateTracks(tracks)
-}
-
-func parseTrackOffset(raw string) (time.Duration, error) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
-		return 0, apperr.New(apperr.CodeInvalidInput, "--track-offset duration cannot be empty")
-	}
-	if d, err := time.ParseDuration(value); err == nil {
-		return d, nil
-	}
-	seconds, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return 0, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid --track-offset duration %q", raw))
-	}
-	return time.Duration(seconds * float64(time.Second)), nil
-}
-
-func trackNames(tracks []audiomerge.Track) []string {
-	names := make([]string, 0, len(tracks))
-	for _, track := range tracks {
-		names = append(names, track.Name)
-	}
-	return names
-}
-
-func trackSourceLabel(tracks []audiomerge.Track) string {
-	parts := make([]string, 0, len(tracks))
-	for _, track := range tracks {
-		parts = append(parts, track.Name+"="+track.Path)
-	}
-	return strings.Join(parts, ", ")
-}
-
-func jobstoreInputTracks(tracks []audiomerge.Track) []jobstore.InputTrack {
-	if len(tracks) == 0 {
-		return nil
-	}
-	out := make([]jobstore.InputTrack, 0, len(tracks))
-	for _, track := range tracks {
-		out = append(out, jobstore.InputTrack{
-			Name:        track.Name,
-			Path:        track.Path,
-			OffsetNanos: int64(track.Offset),
-		})
-	}
-	return out
-}
-
-func writeTrackMap(w io.Writer, tracks []audiomerge.Track) {
-	fmt.Fprintln(w, "Multichannel track map:")
-	for i, track := range tracks {
-		fmt.Fprintf(w, "Channel %d: %s  %s  offset %s\n", i, track.Name, track.Path, track.Offset.String())
-	}
-}
-
-func writeTrackMixdownMap(w io.Writer, tracks []audiomerge.Track) {
-	fmt.Fprintln(w, "Track mixdown map:")
-	for i, track := range tracks {
-		fmt.Fprintf(w, "Track %d: %s  %s  offset %s\n", i+1, track.Name, track.Path, track.Offset.String())
-	}
-}
-
-func submitWebhookTranscription(ctx context.Context, opts *rootOptions, provider transcription.Provider, uploadPath string, transcribeReq sdk.CreateTranscriptRequest, audioSize int64, record jobstore.Record, previousCompleted *jobstore.Record, meta transcribeOutputMeta) error {
+func submitWebhookTranscription(ctx context.Context, opts *rootOptions, provider transcription.Provider, uploadLabel string, transcribeReq sdk.CreateTranscriptRequest, mediaSize int64, record jobstore.Record, previousCompleted *jobstore.Record, meta transcribeOutputMeta) error {
 	var progress *transcribeProgressPrinter
 	if opts.diagnosticsEnabled() {
-		fmt.Fprintf(opts.errOut, "Uploading %s (%s) to ElevenLabs webhook...\n", uploadPath, formatBytes(audioSize))
+		fmt.Fprintf(opts.errOut, "Uploading %s (%s) to ElevenLabs webhook...\n", uploadLabel, formatBytes(mediaSize))
 		progress = newTranscribeProgressPrinter(opts.errOut)
 	}
 	transcribeReq.OnUploadProgress = progressCallback(progress)
@@ -978,6 +745,25 @@ func submitWebhookTranscription(ctx context.Context, opts *rootOptions, provider
 	return nil
 }
 
+func writeCachedSubmission(opts *rootOptions, record jobstore.Record, cachePath, accountNamespace, namespaceSource string) error {
+	data := map[string]any{
+		"job_key":                  record.JobKey,
+		"account_namespace":        accountNamespace,
+		"account_namespace_source": namespaceSource,
+		"cache_status":             "hit",
+		"cache_path":               cachePath,
+		"reused_cache":             true,
+		"webhook_submitted":        false,
+		"transcription_id":         optionalString(record.TranscriptionID),
+	}
+	if opts.json {
+		return output.JSONSuccess(opts.out, data)
+	}
+	fmt.Fprintf(opts.out, "Completed transcript already cached for job %s\n", record.JobKey)
+	fmt.Fprintf(opts.out, "Cache: %s\n", cachePath)
+	return nil
+}
+
 func shouldRecordTranscribeFailure(err error) bool {
 	switch apperr.Code(err) {
 	case apperr.CodeNetwork, apperr.CodeUnexpected:
@@ -1016,75 +802,25 @@ func transcriptJSON(transcript *sdk.Transcript) ([]byte, error) {
 	return raw, nil
 }
 
-func writeTranscriptOutputs(opts *rootOptions, flags transcribeFlags, audioPath, outPath string, transcript *sdk.Transcript, raw []byte, renderReq jobstore.RenderRequest, subtitleTargets []subtitleTarget, meta transcribeOutputMeta) error {
+func writeTranscriptJSON(opts *rootOptions, flags transcribeFlags, raw []byte, meta transcribeOutputMeta) error {
 	if opts.diagnosticsEnabled() {
 		if meta.ReusedCache {
 			fmt.Fprintf(opts.errOut, "Reusing cached ElevenLabs transcript from %s\n", meta.CachePath)
 		}
-		fmt.Fprintln(opts.errOut, "Rendering Markdown transcript...")
 	}
-	md := render.Markdown(transcript, markdownOptionsFromRenderRequest(renderReq))
-	stdoutOutput := strings.TrimSpace(outPath) == "-"
-	if stdoutOutput {
-		if err := writeFilterOutput(opts.out, md); err != nil {
-			return err
+	payload := append(append([]byte(nil), raw...), '\n')
+	if flags.out == "-" {
+		if _, err := opts.out.Write(payload); err != nil {
+			return apperr.Wrap(apperr.CodeFilesystem, "could not write transcript JSON to stdout", err)
 		}
-	} else {
-		if err := filewrite.WriteAtomic(outPath, []byte(md), 0o644, flags.overwrite); err != nil {
-			return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write transcript to %s", outPath), err)
-		}
+		return nil
 	}
-	if flags.rawOut != "" {
-		rawWithNewline := append(append([]byte(nil), raw...), '\n')
-		if err := filewrite.WriteAtomic(flags.rawOut, rawWithNewline, 0o644, flags.overwrite); err != nil {
-			return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write raw transcript to %s", flags.rawOut), err)
-		}
+	if err := filewrite.WriteAtomic(flags.out, payload, 0o644, flags.overwrite); err != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write transcript JSON to %s", flags.out), err)
 	}
-	var subtitleOutputs []subtitleOutputMeta
-	if len(subtitleTargets) > 0 {
-		if opts.diagnosticsEnabled() {
-			fmt.Fprintln(opts.errOut, "Rendering subtitles...")
-		}
-		var err error
-		subtitleOutputs, err = writeSubtitleFiles(transcript, subtitleTargets, subtitleOptionsFromRenderRequest(renderReq, false), flags.overwrite, nil)
-		if err != nil {
-			return err
-		}
+	if opts.diagnosticsEnabled() {
+		fmt.Fprintf(opts.errOut, "Wrote %s\n", flags.out)
 	}
-
-	data := map[string]any{
-		"output_path":              outPath,
-		"raw_output_path":          optionalString(flags.rawOut),
-		"source_file":              audioPath,
-		"model":                    renderReq.Model,
-		"language_code":            transcript.LanguageCode,
-		"transcription_id":         transcript.TranscriptionID,
-		"job_key":                  meta.JobKey,
-		"account_namespace":        meta.AccountNamespace,
-		"account_namespace_source": meta.AccountNamespaceSource,
-		"cache_status":             meta.CacheStatus,
-		"cache_path":               meta.CachePath,
-		"reused_cache":             meta.ReusedCache,
-	}
-	if transcript.AudioDurationSecs != nil {
-		data["audio_duration_secs"] = *transcript.AudioDurationSecs
-	}
-	if len(subtitleOutputs) > 0 {
-		data["subtitle_outputs"] = subtitleOutputs
-	}
-	if opts.json {
-		return output.JSONSuccess(opts.out, data)
-	}
-	statusOut := opts.out
-	if stdoutOutput {
-		statusOut = opts.errOut
-	} else {
-		fmt.Fprintf(statusOut, "Wrote %s\n", outPath)
-	}
-	if flags.rawOut != "" {
-		fmt.Fprintf(statusOut, "Wrote %s\n", flags.rawOut)
-	}
-	writeSubtitleHuman(statusOut, subtitleOutputs)
 	return nil
 }
 
@@ -1106,11 +842,10 @@ type subtitleTarget struct {
 }
 
 type subtitleOutputMeta struct {
-	Format            string   `json:"format"`
-	OutputPath        string   `json:"output_path"`
-	CueCount          int      `json:"cue_count"`
-	SpeakerLabels     []string `json:"speaker_labels"`
-	TimeOffsetSeconds *float64 `json:"time_offset_seconds,omitempty"`
+	Format        string   `json:"format"`
+	OutputPath    string   `json:"output_path"`
+	CueCount      int      `json:"cue_count"`
+	SpeakerLabels []string `json:"speaker_labels"`
 }
 
 func subtitleOptionsFromRenderRequest(req jobstore.RenderRequest, hideSpeakerLabels bool) render.SubtitleOptions {
@@ -1118,20 +853,6 @@ func subtitleOptionsFromRenderRequest(req jobstore.RenderRequest, hideSpeakerLab
 		SpeakerNames:      append([]string(nil), req.SpeakerNames...),
 		HideSpeakerLabels: hideSpeakerLabels,
 	}
-}
-
-func transcribeSubtitlesRequested(flags transcribeFlags) bool {
-	return flags.subtitles ||
-		strings.TrimSpace(flags.subtitleOut) != "" ||
-		strings.TrimSpace(flags.subtitleOutDir) != "" ||
-		normalizeSubtitleFormat(flags.subtitleFormat) != subtitleFormatBoth
-}
-
-func transcribeSubtitleTargets(flags transcribeFlags, basePath string) ([]subtitleTarget, error) {
-	if !transcribeSubtitlesRequested(flags) {
-		return nil, nil
-	}
-	return resolveSubtitleTargets(flags.subtitleFormat, flags.subtitleOut, flags.subtitleOutDir, basePath)
 }
 
 func validateSubtitleOutputFlags(format, outPath, outDir string) error {
@@ -1244,7 +965,7 @@ func ensureWritableSubtitleTargetsWithFlag(targets []subtitleTarget, overwrite b
 	return nil
 }
 
-func writeSubtitleFiles(transcript *sdk.Transcript, targets []subtitleTarget, opts render.SubtitleOptions, force bool, timeOffsetSeconds *float64) ([]subtitleOutputMeta, error) {
+func writeSubtitleFiles(transcript *sdk.Transcript, targets []subtitleTarget, opts render.SubtitleOptions, force bool) ([]subtitleOutputMeta, error) {
 	if err := ensureWritableSubtitleTargets(targets, force); err != nil {
 		return nil, err
 	}
@@ -1261,17 +982,11 @@ func writeSubtitleFiles(transcript *sdk.Transcript, targets []subtitleTarget, op
 		if speakerLabels == nil {
 			speakerLabels = []string{}
 		}
-		var offset *float64
-		if timeOffsetSeconds != nil {
-			value := *timeOffsetSeconds
-			offset = &value
-		}
 		outputs = append(outputs, subtitleOutputMeta{
-			Format:            string(target.Format),
-			OutputPath:        target.Path,
-			CueCount:          len(result.Cues),
-			SpeakerLabels:     speakerLabels,
-			TimeOffsetSeconds: offset,
+			Format:        string(target.Format),
+			OutputPath:    target.Path,
+			CueCount:      len(result.Cues),
+			SpeakerLabels: speakerLabels,
 		})
 	}
 	return outputs, nil
@@ -1290,25 +1005,15 @@ func newTranscriptsCommand(ctx context.Context, opts *rootOptions) *cobra.Comman
 	}
 	cmd.AddCommand(newTranscriptGetCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptDeleteCommand(ctx, opts))
+	cmd.AddCommand(newTranscriptRenderCommand(opts))
 	cmd.AddCommand(newTranscriptLocateCommand(ctx, opts))
 	cmd.AddCommand(newTranscriptImportWebhookCommand(opts))
 	cmd.AddCommand(newTranscriptSubtitlesCommand(opts))
 	return cmd
 }
 
-func newRenderCommand(opts *rootOptions) *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "render",
-		Short: "Render transcript JSON from stdin or a file",
-		Args:  cobra.NoArgs,
-	}
-	cmd.AddCommand(newRenderMarkdownCommand(opts))
-	cmd.AddCommand(newRenderSubtitleCommand(opts, render.SubtitleFormatSRT))
-	cmd.AddCommand(newRenderSubtitleCommand(opts, render.SubtitleFormatVTT))
-	return cmd
-}
-
-func newRenderMarkdownCommand(opts *rootOptions) *cobra.Command {
+func newTranscriptRenderCommand(opts *rootOptions) *cobra.Command {
+	var format string
 	var title string
 	var sourceFile string
 	var model string
@@ -1316,9 +1021,10 @@ func newRenderMarkdownCommand(opts *rootOptions) *cobra.Command {
 	var timestamps bool
 	var speakerNames []string
 	var speakerNamesFile string
+	var noSpeakerLabels bool
 	cmd := &cobra.Command{
-		Use:   "markdown [transcript-json-file|-]",
-		Short: "Render Markdown to stdout",
+		Use:   "render [transcript-json-file|-]",
+		Short: "Render transcript JSON to stdout",
 		Args:  renderInputArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateRenderMode(opts); err != nil {
@@ -1332,63 +1038,43 @@ func newRenderMarkdownCommand(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if strings.TrimSpace(sourceFile) == "" && inputPath != "" {
-				sourceFile = filepath.Base(inputPath)
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "markdown":
+				if strings.TrimSpace(sourceFile) == "" && inputPath != "" {
+					sourceFile = filepath.Base(inputPath)
+				}
+				content := render.Markdown(transcript, render.MarkdownOptions{
+					Title:        strings.TrimSpace(title),
+					SourceFile:   strings.TrimSpace(sourceFile),
+					Model:        strings.TrimSpace(model),
+					Diarized:     diarize || len(names) > 0,
+					Timestamps:   timestamps,
+					SpeakerNames: names,
+				})
+				return writeFilterOutput(opts.out, content)
+			case "srt", "vtt":
+				result, err := render.Subtitle(transcript, render.SubtitleFormat(strings.ToLower(strings.TrimSpace(format))), render.SubtitleOptions{
+					SpeakerNames:      names,
+					HideSpeakerLabels: noSpeakerLabels,
+				})
+				if err != nil {
+					return err
+				}
+				return writeFilterOutput(opts.out, result.Content)
+			default:
+				return apperr.New(apperr.CodeInvalidInput, "--format must be markdown, srt, or vtt")
 			}
-			content := render.Markdown(transcript, render.MarkdownOptions{
-				Title:        strings.TrimSpace(title),
-				SourceFile:   strings.TrimSpace(sourceFile),
-				Model:        strings.TrimSpace(model),
-				Diarized:     diarize || len(names) > 0,
-				Timestamps:   timestamps,
-				SpeakerNames: names,
-			})
-			return writeFilterOutput(opts.out, content)
 		},
 	}
+	cmd.Flags().StringVar(&format, "format", "markdown", "output format: markdown, srt, or vtt")
 	cmd.Flags().StringVar(&title, "title", "", "Markdown title; defaults to the source filename")
 	cmd.Flags().StringVar(&sourceFile, "source-file", "", "source filename for Markdown front matter")
 	cmd.Flags().StringVar(&model, "model", "", "model name for Markdown front matter")
 	cmd.Flags().BoolVar(&diarize, "diarize", false, "render speaker labels when present")
-	cmd.Flags().BoolVar(&timestamps, "timestamps", false, "include timestamps in transcript blocks")
+	cmd.Flags().BoolVar(&timestamps, "timestamps", false, "include timestamps in Markdown transcript blocks")
 	cmd.Flags().StringArrayVar(&speakerNames, "speaker-name", nil, "speaker display name; repeatable and ordered by detected speaker")
 	cmd.Flags().StringVar(&speakerNamesFile, "speaker-names-file", "", "file with one speaker display name per line")
-	return cmd
-}
-
-func newRenderSubtitleCommand(opts *rootOptions, format render.SubtitleFormat) *cobra.Command {
-	var speakerNames []string
-	var speakerNamesFile string
-	var noSpeakerLabels bool
-	cmd := &cobra.Command{
-		Use:   string(format) + " [transcript-json-file|-]",
-		Short: "Render " + strings.ToUpper(string(format)) + " subtitles to stdout",
-		Args:  renderInputArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := validateRenderMode(opts); err != nil {
-				return err
-			}
-			transcript, _, err := readTranscriptInput(opts.in, args)
-			if err != nil {
-				return err
-			}
-			names, err := collectSpeakerNames(speakerNames, speakerNamesFile)
-			if err != nil {
-				return err
-			}
-			result, err := render.Subtitle(transcript, format, render.SubtitleOptions{
-				SpeakerNames:      names,
-				HideSpeakerLabels: noSpeakerLabels,
-			})
-			if err != nil {
-				return err
-			}
-			return writeFilterOutput(opts.out, result.Content)
-		},
-	}
-	cmd.Flags().StringArrayVar(&speakerNames, "speaker-name", nil, "speaker display name; repeatable and ordered by detected speaker")
-	cmd.Flags().StringVar(&speakerNamesFile, "speaker-names-file", "", "file with one speaker display name per line")
-	cmd.Flags().BoolVar(&noSpeakerLabels, "no-speaker-labels", false, "split on speaker changes without rendering speaker labels")
+	cmd.Flags().BoolVar(&noSpeakerLabels, "no-speaker-labels", false, "split subtitles on speaker changes without labels")
 	return cmd
 }
 
@@ -1553,11 +1239,11 @@ func newTranscriptSubtitlesCommand(opts *rootOptions) *cobra.Command {
 	var force bool
 	var noSpeakerLabels bool
 	cmd := &cobra.Command{
-		Use:   "subtitles <audio-or-transcript-file>",
+		Use:   "subtitles <source-or-transcript-file>",
 		Short: "Render SRT or WebVTT subtitles from a cached transcript",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-				return apperr.New(apperr.CodeInvalidInput, "provide an audio or transcript path")
+				return apperr.New(apperr.CodeInvalidInput, "provide a source or transcript path")
 			}
 			return nil
 		},
@@ -1579,7 +1265,7 @@ func newTranscriptSubtitlesCommand(opts *rootOptions) *cobra.Command {
 			if renderReq.Model == "" {
 				renderReq.Model = entry.Record.RemoteRequest.Model
 			}
-			subtitleOutputs, err := writeSubtitleFiles(transcript, targets, subtitleOptionsFromRenderRequest(renderReq, noSpeakerLabels), force, nil)
+			subtitleOutputs, err := writeSubtitleFiles(transcript, targets, subtitleOptionsFromRenderRequest(renderReq, noSpeakerLabels), force)
 			if err != nil {
 				return err
 			}
@@ -1612,21 +1298,19 @@ func subtitleBasePath(record jobstore.Record, fallback string) string {
 	return firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath, fallback)
 }
 
-func newTranscriptLocateCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
+func newTranscriptLocateCommand(_ context.Context, opts *rootOptions) *cobra.Command {
 	var text string
 	var jobKey string
-	var clipOut string
-	var clipSubtitles bool
-	var clipSubtitleFormat string
-	var clipSubtitleOut string
-	var force bool
 	var limit int
 	cmd := &cobra.Command{
-		Use:   "locate <audio-or-transcript-file>",
-		Short: "Find the media timestamp for selected transcript text",
+		Use:   "locate [source-or-transcript-file]",
+		Short: "Find source timestamps for selected transcript text",
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-				return apperr.New(apperr.CodeInvalidInput, "provide an audio or transcript path")
+			if len(args) > 1 || len(args) == 1 && strings.TrimSpace(args[0]) == "" {
+				return apperr.New(apperr.CodeInvalidInput, "provide at most one source or transcript path")
+			}
+			if len(args) == 0 && strings.TrimSpace(jobKey) == "" {
+				return apperr.New(apperr.CodeInvalidInput, "provide a source or transcript path, or pass --job-key")
 			}
 			return nil
 		},
@@ -1638,7 +1322,11 @@ func newTranscriptLocateCommand(ctx context.Context, opts *rootOptions) *cobra.C
 			if err != nil {
 				return err
 			}
-			entry, err := resolveLocateRecord(args[0], jobKey)
+			path := ""
+			if len(args) == 1 {
+				path = args[0]
+			}
+			entry, err := resolveLocateRecord(path, jobKey)
 			if err != nil {
 				return err
 			}
@@ -1653,36 +1341,6 @@ func newTranscriptLocateCommand(ctx context.Context, opts *rootOptions) *cobra.C
 			if len(result.Matches) == 0 {
 				return apperr.New(apperr.CodeNotFound, "could not locate selected text in cached transcript")
 			}
-			clipSubtitleTargets, err := resolveClipSubtitleTargets(clipOut, clipSubtitles, clipSubtitleFormat, clipSubtitleOut)
-			if err != nil {
-				return err
-			}
-			if err := ensureWritableSubtitleTargets(clipSubtitleTargets, force); err != nil {
-				return err
-			}
-			clip, err := writeLocateClip(ctx, entry.Record, result.Matches, clipOut, force)
-			if err != nil {
-				return err
-			}
-			var subtitleOutputs []subtitleOutputMeta
-			if len(clipSubtitleTargets) > 0 {
-				match := result.Matches[0]
-				renderReq := entry.Record.RenderRequest
-				if renderReq.Model == "" {
-					renderReq.Model = entry.Record.RemoteRequest.Model
-				}
-				subtitleOpts := subtitleOptionsFromRenderRequest(renderReq, false)
-				start := match.StartSeconds
-				end := match.EndSeconds
-				subtitleOpts.StartSeconds = &start
-				subtitleOpts.EndSeconds = &end
-				subtitleOpts.TimeOffsetSeconds = start
-				subtitleOutputs, err = writeSubtitleFiles(transcript, clipSubtitleTargets, subtitleOpts, force, &start)
-				if err != nil {
-					return err
-				}
-			}
-
 			data := map[string]any{
 				"job_key":         entry.Record.JobKey,
 				"cache_path":      entry.Path,
@@ -1692,26 +1350,15 @@ func newTranscriptLocateCommand(ctx context.Context, opts *rootOptions) *cobra.C
 				"query":           query,
 				"matches":         result.Matches,
 			}
-			if clip != nil {
-				data["clip"] = clip
-			}
-			if len(subtitleOutputs) > 0 {
-				data["subtitle_outputs"] = subtitleOutputs
-			}
 			if opts.json {
 				return output.JSONSuccess(opts.out, data)
 			}
-			writeLocateHuman(opts.out, entry.Record, result.Matches, clip, subtitleOutputs)
+			writeLocateHuman(opts.out, entry.Record, result.Matches)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&text, "text", "", "selected transcript text to locate; use - to read stdin")
 	cmd.Flags().StringVar(&jobKey, "job-key", "", "explicit local job key when path matching is ambiguous")
-	cmd.Flags().StringVar(&clipOut, "clip-out", "", "write the matched media segment to this path using ffmpeg")
-	cmd.Flags().BoolVar(&clipSubtitles, "clip-subtitles", false, "write subtitle sidecar files for --clip-out")
-	cmd.Flags().StringVar(&clipSubtitleFormat, "clip-subtitle-format", subtitleFormatBoth, "clip subtitle format: srt, vtt, or both")
-	cmd.Flags().StringVar(&clipSubtitleOut, "clip-subtitle-out", "", "write one clip subtitle file to this path; requires --clip-subtitle-format srt or vtt")
-	cmd.Flags().BoolVar(&force, "force", false, "overwrite an existing --clip-out file")
 	cmd.Flags().IntVar(&limit, "limit", locate.DefaultLimit, "maximum number of matches to return")
 	return cmd
 }
@@ -1771,57 +1418,12 @@ func resolveLocateRecord(path, jobKey string) (jobstore.Entry, error) {
 	return matches[0], nil
 }
 
-func writeLocateClip(ctx context.Context, record jobstore.Record, matches []locate.Match, clipOut string, force bool) (*mediaclip.Result, error) {
-	clipOut = strings.TrimSpace(clipOut)
-	if clipOut == "" {
-		return nil, nil
-	}
-	if len(matches) != 1 {
-		return nil, apperr.New(apperr.CodeInvalidInput, "--clip-out requires exactly one located match; narrow the selection or pass --limit 1")
-	}
-	if strings.TrimSpace(record.SourcePath) == "" {
-		return nil, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("cached job %s does not include a source media path; cannot use --clip-out", record.JobKey))
-	}
-	match := matches[0]
-	clip, err := mediaclip.Clip(ctx, mediaclip.Request{
-		SourcePath:   record.SourcePath,
-		OutputPath:   clipOut,
-		StartSeconds: match.StartSeconds,
-		EndSeconds:   match.EndSeconds,
-		Force:        force,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &clip, nil
-}
-
-func resolveClipSubtitleTargets(clipOut string, clipSubtitles bool, format, outPath string) ([]subtitleTarget, error) {
-	requested := clipSubtitles || strings.TrimSpace(outPath) != "" || normalizeSubtitleFormat(format) != subtitleFormatBoth
-	if !requested {
-		return nil, nil
-	}
-	clipOut = strings.TrimSpace(clipOut)
-	if clipOut == "" {
-		return nil, apperr.New(apperr.CodeInvalidInput, "--clip-subtitles requires --clip-out")
-	}
-	return resolveSubtitleTargets(format, outPath, "", clipOut)
-}
-
-func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match, clip *mediaclip.Result, subtitleOutputs []subtitleOutputMeta) {
-	sourcePath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath)
-	sourceLabel := "Audio"
-	if mediaclip.IsVideoPath(sourcePath) {
-		sourceLabel = "Video"
-	}
+func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Match) {
+	sourcePath := firstNonEmptyString(record.SourcePath, record.OutputPath, record.RawOutputPath, record.RenderRequest.SourceFile)
 	if len(matches) == 1 {
 		match := matches[0]
 		fmt.Fprintf(w, "Timestamp: %s (%.3fs)\n", match.Timestamp, match.StartSeconds)
-		fmt.Fprintf(w, "%s: %s\n", sourceLabel, sourcePath)
-		if clip != nil {
-			fmt.Fprintf(w, "Clip: %s\n", clip.OutputPath)
-		}
-		writeSubtitleHuman(w, subtitleOutputs)
+		fmt.Fprintf(w, "Source: %s\n", sourcePath)
 		fmt.Fprintf(w, "Match: %s\n", match.Text)
 		if match.Context != "" {
 			fmt.Fprintf(w, "Context: %s\n", match.Context)
@@ -1829,7 +1431,7 @@ func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Matc
 		return
 	}
 
-	fmt.Fprintf(w, "%s: %s\n", sourceLabel, sourcePath)
+	fmt.Fprintf(w, "Source: %s\n", sourcePath)
 	fmt.Fprintf(w, "Matches: %d\n", len(matches))
 	for i, match := range matches {
 		fmt.Fprintf(w, "%d. %s (%.3fs) %s\n", i+1, match.Timestamp, match.StartSeconds, match.Text)
@@ -1837,7 +1439,6 @@ func writeLocateHuman(w io.Writer, record jobstore.Record, matches []locate.Matc
 			fmt.Fprintf(w, "   Context: %s\n", match.Context)
 		}
 	}
-	writeSubtitleHuman(w, subtitleOutputs)
 }
 
 func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
@@ -1878,8 +1479,12 @@ func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
 				return err
 			}
 
-			targetOut := firstNonEmptyString(outPath, record.OutputPath)
-			targetRawOut := firstNonEmptyString(rawOutPath, record.RawOutputPath)
+			targetOut := outPath
+			targetRawOut := rawOutPath
+			if record.InputContract == "" {
+				targetOut = firstNonEmptyString(targetOut, record.OutputPath)
+				targetRawOut = firstNonEmptyString(targetRawOut, record.RawOutputPath)
+			}
 			if err := ensureWritableTarget(targetOut, force); err != nil {
 				return err
 			}
@@ -1981,19 +1586,18 @@ func newRequestCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	return cmd
 }
 
-func validateAudioPath(path string) (int64, error) {
+func validateMediaPath(path string) (int64, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read audio or video file %s", path), err)
+		return 0, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read media file %s", path), err)
 	}
 	if info.IsDir() {
-		return 0, apperr.New(apperr.CodeInvalidInput, "audio or video path must be a file")
+		return 0, apperr.New(apperr.CodeInvalidInput, "media path must be a file")
+	}
+	if info.Size() == 0 {
+		return 0, apperr.New(apperr.CodeInvalidInput, "media file is empty")
 	}
 	return info.Size(), nil
-}
-
-func isVideoPath(path string) bool {
-	return mediaclip.IsVideoPath(path)
 }
 
 func validateTranscribeFlags(flags transcribeFlags) error {
@@ -2002,40 +1606,19 @@ func validateTranscribeFlags(flags transcribeFlags) error {
 	default:
 		return apperr.New(apperr.CodeInvalidInput, "--model must be scribe_v2 or scribe_v1")
 	}
-	if len(flags.trackOffsets) > 0 && len(flags.tracks) == 0 {
-		return apperr.New(apperr.CodeInvalidInput, "--track-offset requires --track")
-	}
-	if flags.trackMixdown && len(flags.tracks) == 0 {
-		return apperr.New(apperr.CodeInvalidInput, "--track-mixdown requires --track")
-	}
-	if len(flags.tracks) > 0 && strings.TrimSpace(flags.inputName) != "" {
-		return apperr.New(apperr.CodeInvalidInput, "--input-name cannot be used with --track")
-	}
-	if len(flags.tracks) > 0 {
-		if !flags.trackMixdown && flags.diarize {
-			return apperr.New(apperr.CodeInvalidInput, "--diarize cannot be used with --track")
-		}
-		if !flags.trackMixdown && flags.speakers > 0 {
-			return apperr.New(apperr.CodeInvalidInput, "--speakers cannot be used with --track")
-		}
-		if !flags.trackMixdown && (len(flags.speakerNames) > 0 || flags.speakerNamesFile != "") {
-			return apperr.New(apperr.CodeInvalidInput, "--speaker-name and --speaker-names-file cannot be used with --track; use the --track names instead")
-		}
-	}
 	if flags.speakers < 0 || flags.speakers > 32 {
 		return apperr.New(apperr.CodeInvalidInput, "--speakers must be between 1 and 32")
 	}
 	if flags.clean && flags.model != "scribe_v2" {
 		return apperr.New(apperr.CodeInvalidInput, "--clean is only supported with scribe_v2")
 	}
-	if flags.webhookID != "" && !flags.webhook {
-		return apperr.New(apperr.CodeInvalidInput, "--webhook-id requires --webhook")
+	switch flags.fileFormat {
+	case "other", "pcm_s16le_16":
+	default:
+		return apperr.New(apperr.CodeInvalidInput, "--file-format must be other or pcm_s16le_16")
 	}
-	if err := validateSubtitleOutputFlags(flags.subtitleFormat, flags.subtitleOut, flags.subtitleOutDir); err != nil {
-		return err
-	}
-	if transcribeSubtitlesRequested(flags) && flags.webhook {
-		return apperr.New(apperr.CodeInvalidInput, "--subtitles cannot be used with --webhook; import the webhook result and run transcripts subtitles")
+	if flags.multiChannel && (flags.diarize || flags.speakers > 0 || len(flags.speakerNames) > 0 || strings.TrimSpace(flags.speakerNamesFile) != "") {
+		return apperr.New(apperr.CodeInvalidInput, "--multi-channel cannot be combined with diarization or speaker-name options")
 	}
 	return nil
 }
@@ -2054,10 +1637,10 @@ func validateStdinInputName(value string) (string, error) {
 	return value, nil
 }
 
-func spoolMediaInput(in io.Reader, inputName string) (string, error) {
+func spoolMediaInput(in io.Reader, inputName string) (string, int64, error) {
 	tmp, err := os.CreateTemp("", "podscribe-stdin-*"+filepath.Ext(inputName))
 	if err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, "could not create temporary file for media input", err)
+		return "", 0, apperr.Wrap(apperr.CodeFilesystem, "could not create temporary file for media input", err)
 	}
 	path := tmp.Name()
 	remove := true
@@ -2066,15 +1649,19 @@ func spoolMediaInput(in io.Reader, inputName string) (string, error) {
 			_ = os.Remove(path)
 		}
 	}()
-	if _, err := io.Copy(tmp, in); err != nil {
+	size, err := io.Copy(tmp, in)
+	if err != nil {
 		_ = tmp.Close()
-		return "", apperr.Wrap(apperr.CodeFilesystem, "could not spool media input from stdin", err)
+		return "", 0, apperr.Wrap(apperr.CodeFilesystem, "could not spool media input from stdin", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, "could not close temporary media input", err)
+		return "", 0, apperr.Wrap(apperr.CodeFilesystem, "could not close temporary media input", err)
+	}
+	if size == 0 {
+		return "", 0, apperr.New(apperr.CodeInvalidInput, "media input from stdin is empty")
 	}
 	remove = false
-	return path, nil
+	return path, size, nil
 }
 
 func collectKeyterms(flagTerms []string, filePath string) ([]string, error) {
@@ -2163,14 +1750,6 @@ func validateSpeakerNames(names []string, speakers int) error {
 	return nil
 }
 
-func defaultTranscriptPath(audioPath string) string {
-	dir := filepath.Dir(audioPath)
-	base := filepath.Base(audioPath)
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	return filepath.Join(dir, stem+".transcript.md")
-}
-
 func ensureWritableTarget(path string, force bool) error {
 	return ensureWritableTargetWithFlag(path, force, "--force")
 }
@@ -2179,7 +1758,9 @@ func ensureWritableTargetWithFlag(path string, overwrite bool, flag string) erro
 	if path == "" {
 		return nil
 	}
-	if _, err := os.Stat(path); err == nil && !overwrite {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("output path %s is a directory", path))
+	} else if err == nil && !overwrite {
 		return apperr.New(apperr.CodeFilesystem, fmt.Sprintf("%s already exists; use %s to overwrite", path, flag))
 	} else if err != nil && !os.IsNotExist(err) {
 		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not inspect %s", path), err)
@@ -2187,48 +1768,17 @@ func ensureWritableTargetWithFlag(path string, overwrite bool, flag string) erro
 	return nil
 }
 
-func validateTranscribePaths(input transcribeInput, outPath, rawOutPath string, subtitleTargets []subtitleTarget) error {
-	inputPaths := make([]string, 0, len(input.Tracks)+1)
-	if strings.TrimSpace(input.SourcePath) != "" {
-		inputPaths = append(inputPaths, input.SourcePath)
+func validateTranscribePath(inputPath, outputPath string) error {
+	canonicalInput, err := canonicalPath(inputPath)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not resolve input path %s", inputPath), err)
 	}
-	for _, track := range input.Tracks {
-		inputPaths = append(inputPaths, track.Path)
+	canonicalOutput, err := canonicalPath(outputPath)
+	if err != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not resolve output path %s", outputPath), err)
 	}
-
-	outputPaths := make([]string, 0, len(subtitleTargets)+2)
-	for _, path := range []string{outPath, rawOutPath} {
-		if strings.TrimSpace(path) != "" && strings.TrimSpace(path) != "-" {
-			outputPaths = append(outputPaths, path)
-		}
-	}
-	for _, target := range subtitleTargets {
-		if strings.TrimSpace(target.Path) != "" && strings.TrimSpace(target.Path) != "-" {
-			outputPaths = append(outputPaths, target.Path)
-		}
-	}
-
-	canonicalInputs := make(map[string]string, len(inputPaths))
-	for _, path := range inputPaths {
-		canonical, err := canonicalPath(path)
-		if err != nil {
-			return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not resolve input path %s", path), err)
-		}
-		canonicalInputs[canonical] = path
-	}
-	canonicalOutputs := make(map[string]string, len(outputPaths))
-	for _, path := range outputPaths {
-		canonical, err := canonicalPath(path)
-		if err != nil {
-			return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not resolve output path %s", path), err)
-		}
-		if inputPath, exists := canonicalInputs[canonical]; exists {
-			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("output path must differ from input path: %s aliases %s", path, inputPath))
-		}
-		if other, exists := canonicalOutputs[canonical]; exists {
-			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("output paths must be distinct: %s aliases %s", path, other))
-		}
-		canonicalOutputs[canonical] = path
+	if canonicalInput == canonicalOutput {
+		return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("output path must differ from input path: %s aliases %s", outputPath, inputPath))
 	}
 	return nil
 }
