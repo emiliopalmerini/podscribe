@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -169,12 +170,33 @@ func TestTranscribeSendsMultichannelFields(t *testing.T) {
 		TimestampsGranularity:   "word",
 		UseMultiChannel:         boolPtr(true),
 		MultichannelOutputStyle: "combined",
+		FileFormat:              "pcm_s16le_16",
 	})
 	if err != nil {
 		t.Fatalf("CreateTranscript() error = %v", err)
 	}
 	assertField(t, fields, "use_multi_channel", "true")
 	assertField(t, fields, "multichannel_output_style", "combined")
+	assertField(t, fields, "file_format", "pcm_s16le_16")
+}
+
+func TestOpenTranscriptFileUsesProvidedUploadName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "podscribe-stdin-random.flac")
+	if err := osWriteFile(path, []byte("fake audio")); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	file, closeFile, size, err := OpenTranscriptFile(path, "episode.flac")
+	if err != nil {
+		t.Fatalf("OpenTranscriptFile() error = %v", err)
+	}
+	t.Cleanup(func() { _ = closeFile() })
+	if file.Name != "episode.flac" {
+		t.Fatalf("upload name = %q, want exact input name", file.Name)
+	}
+	if size != int64(len("fake audio")) {
+		t.Fatalf("size = %d", size)
+	}
 }
 
 func TestGetDeleteAndRawGET(t *testing.T) {
@@ -615,7 +637,7 @@ func assertField(t *testing.T, fields map[string][]string, name, want string) {
 
 func transcriptFileForTest(t *testing.T, path string) *sdk.File {
 	t.Helper()
-	file, closeFile, _, err := OpenTranscriptFile(path)
+	file, closeFile, _, err := OpenTranscriptFile(path, filepath.Base(path))
 	if err != nil {
 		t.Fatalf("open transcript file: %v", err)
 	}

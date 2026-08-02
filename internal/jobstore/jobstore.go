@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	SchemaVersion = 1
+	SchemaVersion              = 1
+	PreparedMediaInputContract = "podscribe:prepared-media:v2"
 
 	StatusPending   = "pending"
 	StatusSubmitted = "submitted"
@@ -26,6 +27,8 @@ const (
 
 type RemoteRequest struct {
 	Model                   string   `json:"model"`
+	FileFormat              string   `json:"file_format"`
+	UploadName              string   `json:"upload_name"`
 	Language                string   `json:"language,omitempty"`
 	Diarize                 bool     `json:"diarize"`
 	Speakers                int      `json:"speakers,omitempty"`
@@ -33,7 +36,7 @@ type RemoteRequest struct {
 	Clean                   bool     `json:"clean"`
 	TagAudioEvents          bool     `json:"tag_audio_events"`
 	TimestampsGranularity   string   `json:"timestamps_granularity"`
-	UseMultiChannel         bool     `json:"use_multi_channel,omitempty"`
+	UseMultiChannel         bool     `json:"use_multi_channel"`
 	MultichannelOutputStyle string   `json:"multichannel_output_style,omitempty"`
 }
 
@@ -54,6 +57,7 @@ type Record struct {
 	BaseURL          string          `json:"base_url"`
 	AudioSHA256      string          `json:"audio_sha256"`
 	RequestHash      string          `json:"request_hash"`
+	InputContract    string          `json:"input_contract,omitempty"`
 	RemoteRequest    RemoteRequest   `json:"remote_request"`
 	RenderRequest    RenderRequest   `json:"render_request"`
 	SourcePath       string          `json:"source_path,omitempty"`
@@ -287,13 +291,27 @@ func validateJobKey(jobKey string) error {
 func FileSHA256(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not open audio file %s for hashing", path), err)
+		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not open media file %s for hashing", path), err)
 	}
 	defer file.Close()
 
+	hash, err := ReadSeekerSHA256(file)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not hash media file %s", path), err)
+	}
+	return hash, nil
+}
+
+func ReadSeekerSHA256(reader io.ReadSeeker) (string, error) {
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not hash audio file %s", path), err)
+	if _, err := io.Copy(hash, reader); err != nil {
+		return "", err
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
@@ -311,7 +329,7 @@ func JobKey(baseURL, accountNamespace, audioSHA256, requestHash string) (string,
 		AudioSHA256      string `json:"audio_sha256"`
 		RequestHash      string `json:"request_hash"`
 	}{
-		Version:          "podscribe:v1",
+		Version:          PreparedMediaInputContract,
 		BaseURL:          strings.TrimRight(baseURL, "/"),
 		AccountNamespace: accountNamespace,
 		AudioSHA256:      audioSHA256,

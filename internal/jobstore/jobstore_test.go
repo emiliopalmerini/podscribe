@@ -1,6 +1,11 @@
 package jobstore
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,6 +72,8 @@ func TestPathRejectsUnsafeJobKeys(t *testing.T) {
 func TestRequestHashNormalizesKeytermOrder(t *testing.T) {
 	base := RemoteRequest{
 		Model:                 "scribe_v2",
+		FileFormat:            "other",
+		UploadName:            "episode.mp3",
 		Diarize:               true,
 		Speakers:              2,
 		Keyterms:              []string{"Emilio", "Podscribe"},
@@ -96,6 +103,121 @@ func TestRequestHashNormalizesKeytermOrder(t *testing.T) {
 	}
 	if changedHash == got {
 		t.Fatal("request hash did not change for remote parameter change")
+	}
+
+	multiChannel := base
+	multiChannel.UseMultiChannel = true
+	multiChannel.MultichannelOutputStyle = "combined"
+	multiChannelHash, err := RequestHash(multiChannel)
+	if err != nil {
+		t.Fatalf("RequestHash(multiChannel) error = %v", err)
+	}
+	if multiChannelHash == got {
+		t.Fatal("request hash did not change for multichannel transcription")
+	}
+
+	pcm := base
+	pcm.FileFormat = "pcm_s16le_16"
+	pcmHash, err := RequestHash(pcm)
+	if err != nil {
+		t.Fatalf("RequestHash(pcm) error = %v", err)
+	}
+	if pcmHash == got {
+		t.Fatal("request hash did not change for file format")
+	}
+
+	differentName := base
+	differentName.UploadName = "episode.mp4"
+	differentNameHash, err := RequestHash(differentName)
+	if err != nil {
+		t.Fatalf("RequestHash(differentName) error = %v", err)
+	}
+	if differentNameHash == got {
+		t.Fatal("request hash did not change for provider-visible upload name")
+	}
+}
+
+func TestJobKeyUsesPreparedMediaInputContract(t *testing.T) {
+	got, err := JobKey("https://api.elevenlabs.io", UserNamespace("user_123"), "media-sha", "request-sha")
+	if err != nil {
+		t.Fatalf("JobKey() error = %v", err)
+	}
+	legacy, err := HashJSON(struct {
+		Version          string `json:"version"`
+		BaseURL          string `json:"base_url"`
+		AccountNamespace string `json:"account_namespace"`
+		AudioSHA256      string `json:"audio_sha256"`
+		RequestHash      string `json:"request_hash"`
+	}{
+		Version:          "podscribe:v1",
+		BaseURL:          "https://api.elevenlabs.io",
+		AccountNamespace: UserNamespace("user_123"),
+		AudioSHA256:      "media-sha",
+		RequestHash:      "request-sha",
+	})
+	if err != nil {
+		t.Fatalf("HashJSON(legacy) error = %v", err)
+	}
+	if got == legacy {
+		t.Fatal("prepared-media job key collides with legacy preprocessing contract")
+	}
+}
+
+func TestLoadReadsLegacyMultitrackMetadata(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path, err := Path("legacy-tracks")
+	if err != nil {
+		t.Fatalf("Path() error = %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	legacy := map[string]any{
+		"schema_version": 1,
+		"job_key":        "legacy-tracks",
+		"status":         StatusCompleted,
+		"input_tracks": []map[string]any{
+			{"name": "Host", "path": "host.wav"},
+			{"name": "Guest", "path": "guest.wav", "offset_nanos": 500000000},
+		},
+	}
+	b, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("Marshal() error = %v", err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	record, found, err := Load("legacy-tracks")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !found || len(record.InputTracks) != 2 || record.InputTracks[1].Name != "Guest" || record.InputTracks[1].OffsetNanos != 500000000 {
+		t.Fatalf("legacy record = %+v", record)
+	}
+}
+
+func TestReadSeekerSHA256RewindsInput(t *testing.T) {
+	reader := bytes.NewReader([]byte("prepared media"))
+	if _, err := reader.Seek(5, 0); err != nil {
+		t.Fatalf("Seek() error = %v", err)
+	}
+	got, err := ReadSeekerSHA256(reader)
+	if err != nil {
+		t.Fatalf("ReadSeekerSHA256() error = %v", err)
+	}
+	sum := sha256.Sum256([]byte("prepared media"))
+	want := hex.EncodeToString(sum[:])
+	if got != want {
+		t.Fatalf("hash = %q, want %q", got, want)
+	}
+	b, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if string(b) != "prepared media" {
+		t.Fatalf("rewound input = %q", b)
 	}
 }
 

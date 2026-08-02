@@ -82,35 +82,6 @@ func TestSubtitleWrapsAndSplitsReadableLines(t *testing.T) {
 	}
 }
 
-func TestSubtitleFiltersAndRebasesClipRange(t *testing.T) {
-	beforeStart, beforeEnd := 10.0, 10.2
-	clipStart, clipEnd := 10.7, 11.0
-	textStart, textEnd := 11.1, 11.4
-	afterStart, afterEnd := 12.0, 12.2
-	rangeStart, rangeEnd := 10.5, 12.0
-
-	result, err := Subtitle(&elevenlabs.Transcript{
-		Words: []elevenlabs.TranscriptWord{
-			{Text: "Before", Type: "word", Start: &beforeStart, End: &beforeEnd},
-			{Text: "Clip", Type: "word", Start: &clipStart, End: &clipEnd},
-			{Text: "text.", Type: "word", Start: &textStart, End: &textEnd},
-			{Text: "After", Type: "word", Start: &afterStart, End: &afterEnd},
-		},
-	}, SubtitleFormatSRT, SubtitleOptions{
-		HideSpeakerLabels: true,
-		StartSeconds:      &rangeStart,
-		EndSeconds:        &rangeEnd,
-		TimeOffsetSeconds: rangeStart,
-	})
-	if err != nil {
-		t.Fatalf("Subtitle() error = %v", err)
-	}
-	want := "1\n00:00:00,200 --> 00:00:00,900\nClip text.\n\n"
-	if result.Content != want {
-		t.Fatalf("clip SRT = %q, want %q", result.Content, want)
-	}
-}
-
 func TestSubtitleRejectsMissingWordTiming(t *testing.T) {
 	_, err := Subtitle(&elevenlabs.Transcript{
 		Text:  "Hello world.",

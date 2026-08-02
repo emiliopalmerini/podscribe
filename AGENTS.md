@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`podscribe` is a Go CLI for transcribing podcast audio and video with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and file output, `internal/config` for auth and local config, `internal/elevenlabs` for API requests and response types, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown and subtitle output, `internal/output` for JSON envelopes, `internal/audioextract` for video audio extraction, `internal/audiomerge` for track merging or mixdown, `internal/mediaclip` and `internal/locate` for transcript lookup and clip export, and `internal/transcription` for provider interfaces. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
+`podscribe` is a Go CLI for transcription and transcript data with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and output orchestration, `internal/config` for auth and local config, `internal/elevenlabs` for API requests and upload helpers, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown and subtitle transformations, `internal/locate` for text-to-timestamp lookup, `internal/output` for JSON status envelopes, and `internal/transcription` for provider interfaces. Media extraction, conversion, probing, merging, synchronization, and clipping are explicitly outside the repository boundary. Podscribe must never execute or depend on `ffmpeg` or `ffprobe`; callers can compose optional external tools through pipes. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
 
 ## Build, Test, and Development Commands
 
@@ -18,7 +18,7 @@
 
 ## Coding Style & Naming Conventions
 
-Use standard Go formatting with tabs via `gofmt`; do not hand-format alignment. Keep package names short and lowercase. Prefer small functions with explicit errors over hidden process exits, especially inside `internal/` packages. CLI-facing errors should preserve machine-readable JSON behavior and redact secrets. Keep stdout parseable for `--json`; progress and diagnostics belong on stderr.
+Use standard Go formatting with tabs via `gofmt`; do not hand-format alignment. Keep package names short and lowercase. Prefer small functions with explicit errors over hidden process exits, especially inside `internal/` packages. CLI-facing errors should preserve machine-readable JSON behavior and redact secrets. `transcribe` stdout is normalized transcript JSON, transcript render stdout is the rendered artifact, and global `--json` is reserved for status envelopes on other commands. Progress and diagnostics belong on stderr.
 
 ## Testing Guidelines
 

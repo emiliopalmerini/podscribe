@@ -33,9 +33,6 @@ type SubtitleOptions struct {
 	MaxLines              int
 	MaxCueDurationSeconds float64
 	SilenceGapSeconds     float64
-	StartSeconds          *float64
-	EndSeconds            *float64
-	TimeOffsetSeconds     float64
 }
 
 type SubtitleResult struct {
@@ -101,9 +98,6 @@ func Subtitle(resp *elevenlabs.Transcript, format SubtitleFormat, opts SubtitleO
 
 func BuildSubtitleCues(resp *elevenlabs.Transcript, opts SubtitleOptions) ([]SubtitleCue, []string, error) {
 	opts = subtitleOptionsWithDefaults(opts)
-	if opts.StartSeconds != nil && opts.EndSeconds != nil && *opts.EndSeconds <= *opts.StartSeconds {
-		return nil, nil, apperr.New(apperr.CodeInvalidInput, "subtitle end time must be after start time")
-	}
 
 	words, err := collectSubtitleWords(resp, opts)
 	if err != nil {
@@ -187,7 +181,6 @@ func collectSubtitleWords(resp *elevenlabs.Transcript, opts SubtitleOptions) ([]
 	chunks := resp.Chunks()
 	labels := subtitleSpeakerLabels(chunks, opts.SpeakerNames)
 	words := make([]subtitleWord, 0)
-	var hasTimedWords bool
 	order := 0
 
 	for _, chunk := range chunks {
@@ -199,8 +192,6 @@ func collectSubtitleWords(resp *elevenlabs.Transcript, opts SubtitleOptions) ([]
 			if word.Start == nil {
 				continue
 			}
-			hasTimedWords = true
-
 			start := *word.Start
 			end := start
 			if word.End != nil {
@@ -209,28 +200,6 @@ func collectSubtitleWords(resp *elevenlabs.Transcript, opts SubtitleOptions) ([]
 			if end < start {
 				end = start
 			}
-			if opts.StartSeconds != nil && end <= *opts.StartSeconds {
-				continue
-			}
-			if opts.EndSeconds != nil && start >= *opts.EndSeconds {
-				continue
-			}
-			if opts.StartSeconds != nil && start < *opts.StartSeconds {
-				start = *opts.StartSeconds
-			}
-			if opts.EndSeconds != nil && end > *opts.EndSeconds {
-				end = *opts.EndSeconds
-			}
-
-			start -= opts.TimeOffsetSeconds
-			end -= opts.TimeOffsetSeconds
-			if start < 0 {
-				start = 0
-			}
-			if end < start {
-				end = start
-			}
-
 			key := subtitleWordSpeakerKey(chunk, word)
 			words = append(words, subtitleWord{
 				Text:         word.Text,
@@ -245,9 +214,6 @@ func collectSubtitleWords(resp *elevenlabs.Transcript, opts SubtitleOptions) ([]
 	}
 
 	if len(words) == 0 {
-		if hasTimedWords {
-			return nil, apperr.New(apperr.CodeNotFound, "selected subtitle range does not include timed transcript words")
-		}
 		return nil, apperr.New(apperr.CodeNotFound, "transcript does not include word-level timing")
 	}
 
