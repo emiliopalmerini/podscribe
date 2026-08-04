@@ -111,6 +111,9 @@ func writeChunk(b *strings.Builder, chunk elevenlabs.Transcript, diarized, times
 	}
 
 	blocks := groupWords(chunk.Words)
+	if diarized {
+		blocks = mergeAdjacentSpeakerBlocks(blocks)
+	}
 	for _, block := range blocks {
 		line := strings.TrimSpace(block.Text)
 		if diarized && block.Speaker != "" {
@@ -191,6 +194,19 @@ func groupWords(words []elevenlabs.TranscriptWord) []block {
 		return *blocks[i].Start < *blocks[j].Start
 	})
 	return blocks
+}
+
+func mergeAdjacentSpeakerBlocks(blocks []block) []block {
+	merged := make([]block, 0, len(blocks))
+	for _, current := range blocks {
+		last := len(merged) - 1
+		if last >= 0 && current.Speaker != "" && merged[last].Speaker == current.Speaker {
+			merged[last].Text = strings.TrimSpace(merged[last].Text + " " + current.Text)
+			continue
+		}
+		merged = append(merged, current)
+	}
+	return merged
 }
 
 func appendToken(b *strings.Builder, token, typ string) {

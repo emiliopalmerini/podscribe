@@ -162,6 +162,48 @@ func TestMarkdownRendersNamedSpeakerWithTimestamps(t *testing.T) {
 	}
 }
 
+func TestMarkdownMergesConsecutiveBlocksFromSameSpeaker(t *testing.T) {
+	start0, end0 := 1.0, 1.2
+	start1, end1 := 4.0, 4.2
+	start2, end2 := 5.0, 5.2
+	start3, end3 := 8.0, 8.2
+
+	got := Markdown(&elevenlabs.Transcript{
+		LanguageCode:    "en",
+		TranscriptionID: "tx_123",
+		Words: []elevenlabs.TranscriptWord{
+			{Text: "First.", Type: "word", Start: &start0, End: &end0, SpeakerID: "speaker_0"},
+			{Text: "Second.", Type: "word", Start: &start1, End: &end1, SpeakerID: "speaker_0"},
+			{Text: "Reply.", Type: "word", Start: &start2, End: &end2, SpeakerID: "speaker_1"},
+			{Text: "Third.", Type: "word", Start: &start3, End: &end3, SpeakerID: "speaker_0"},
+		},
+	}, MarkdownOptions{
+		Title:        "Episode 1",
+		SourceFile:   "episode.mp3",
+		Model:        "scribe_v2",
+		GeneratedAt:  time.Date(2026, 6, 24, 10, 0, 0, 0, time.UTC),
+		Diarized:     true,
+		Timestamps:   true,
+		SpeakerNames: []string{"Emilio", "Guest"},
+	})
+
+	for _, want := range []string{
+		"[00:00:01] Emilio: First. Second.",
+		"[00:00:05] Guest: Reply.",
+		"[00:00:08] Emilio: Third.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("Markdown() missing %q\n%s", want, got)
+		}
+	}
+	if count := strings.Count(got, "Emilio:"); count != 2 {
+		t.Fatalf("Markdown() rendered %d Emilio labels, want 2\n%s", count, got)
+	}
+	if strings.Contains(got, "[00:00:04]") {
+		t.Fatalf("Markdown() retained a timestamp inside a merged speaker turn:\n%s", got)
+	}
+}
+
 func TestMarkdownKeepsSpeakerLabelsStableAcrossChunks(t *testing.T) {
 	start0, end0 := 1.2, 1.7
 	start1, end1 := 2.0, 2.4
