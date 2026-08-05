@@ -2,8 +2,6 @@
 
 `podscribe` is a Go CLI for creating and working with ElevenLabs speech-to-text transcripts.
 
-Podscribe manages transcription and transcript data only. It uploads one prepared media input unchanged and never extracts, converts, mixes, synchronizes, probes, or clips media. In particular, Podscribe never executes `ffmpeg` or `ffprobe`; those are optional external tools that can prepare bytes for a Unix pipeline.
-
 ## Install
 
 With Go:
@@ -212,23 +210,6 @@ The new input contract deliberately does not match legacy jobs. In particular, a
 Existing cache records remain readable. Legacy source and output paths can still select completed records for transcript lookup and subtitles. Legacy stdin and multitrack jobs have no durable source path and are recoverable with an explicit `--job-key`. Deprecated `input_tracks` metadata remains decodable, but new jobs never create it.
 
 Use `--retranscribe` to bypass a completed cache and request a new paid transcription. If that replacement fails, the previous completed record remains available.
-
-## Breaking Changes
-
-Podscribe no longer provides media extraction, track merge/mixdown, synchronization, probing, or clipping. The following flags were removed:
-
-- `--track`
-- `--track-offset`
-- `--track-mixdown`
-- `--clip-out`
-- `--clip-subtitles`
-- `--clip-subtitle-format`
-- `--clip-subtitle-out`
-- clip-specific `--force`
-
-`transcribe` no longer renders Markdown or subtitle sidecars. Its former `--raw-out` is redundant because transcript JSON is now the primary output. Use `--out` for JSON and compose `transcripts render` for Markdown, SRT, or VTT.
-
-Asynchronous `transcribe --webhook` moved to `submit`. Top-level `render` moved to `transcripts render --format ...`.
 
 ## JSON Status
 
