@@ -89,10 +89,7 @@ func findChunkMatches(chunk elevenlabs.Transcript, tokens []token, queryTokens [
 		if end != nil {
 			endSeconds = *end
 		}
-		contextStart := startIndex - 5
-		if contextStart < 0 {
-			contextStart = 0
-		}
+		contextStart := max(startIndex-5, 0)
 		contextEnd := endIndex + 5
 		if contextEnd >= len(chunk.Words) {
 			contextEnd = len(chunk.Words) - 1

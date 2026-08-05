@@ -293,8 +293,7 @@ func wrapSDKError(err error, parseMessage string) error {
 	if err == nil {
 		return nil
 	}
-	var apiErr *el.APIError
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*el.APIError](err); ok {
 		return newAPIErrorFromSDK(apiErr)
 	}
 	if parseMessage != "" && strings.Contains(err.Error(), "decode response") {
@@ -383,8 +382,7 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 }
 
 func isNetworkError(err error) bool {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
 	var netErr net.Error
@@ -395,16 +393,13 @@ func isRetryableConnectionError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		err = urlErr.Err
 	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return true
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)

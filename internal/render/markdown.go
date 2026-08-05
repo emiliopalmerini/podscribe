@@ -314,10 +314,7 @@ func formatTimestamp(seconds *float64) string {
 	if seconds == nil {
 		return "[--:--:--]"
 	}
-	total := int(*seconds)
-	if total < 0 {
-		total = 0
-	}
+	total := max(int(*seconds), 0)
 	h := total / 3600
 	m := (total % 3600) / 60
 	s := total % 60

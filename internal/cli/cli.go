@@ -600,17 +600,17 @@ func buildTranscriptRequest(file *sdk.File, flags transcribeFlags, keyterms []st
 		LanguageCode:          flags.language,
 		NumSpeakers:           speakers,
 		Keyterms:              append([]string(nil), keyterms...),
-		TagAudioEvents:        boolPtr(!flags.noAudioEvents),
+		TagAudioEvents:        new(!flags.noAudioEvents),
 		TimestampsGranularity: "word",
 	}
 	if diarize {
-		req.Diarize = boolPtr(true)
+		req.Diarize = new(true)
 	}
 	if flags.clean {
-		req.NoVerbatim = boolPtr(true)
+		req.NoVerbatim = new(true)
 	}
 	if flags.multiChannel {
-		req.UseMultiChannel = boolPtr(true)
+		req.UseMultiChannel = new(true)
 		req.MultichannelOutputStyle = "combined"
 	}
 	return req
@@ -1673,7 +1673,7 @@ func collectKeyterms(flagTerms []string, filePath string) ([]string, error) {
 	if err != nil {
 		return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read keyterms file %s", filePath), err)
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -1719,7 +1719,7 @@ func collectSpeakerNames(flagNames []string, filePath string) ([]string, error) 
 		if err != nil {
 			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read speaker names file %s", filePath), err)
 		}
-		for _, line := range strings.Split(string(b), "\n") {
+		for line := range strings.SplitSeq(string(b), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -1810,10 +1810,6 @@ func optionalStringPtr(value *string) any {
 		return nil
 	}
 	return *value
-}
-
-func boolPtr(value bool) *bool {
-	return &value
 }
 
 func firstNonEmptyString(values ...string) string {

@@ -28,9 +28,10 @@ func run() int {
 	go func() {
 		select {
 		case received := <-signals:
-			if received == os.Interrupt {
+			switch received {
+			case os.Interrupt:
 				receivedSignal.Store(2)
-			} else if received == syscall.SIGTERM {
+			case syscall.SIGTERM:
 				receivedSignal.Store(int32(syscall.SIGTERM))
 			}
 			cancel()
