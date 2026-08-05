@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
 	"github.com/emiliopalmerini/podscribe/internal/filewrite"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
+	"github.com/emiliopalmerini/podscribe/internal/jsondecode"
 	"github.com/emiliopalmerini/podscribe/internal/locate"
 	"github.com/emiliopalmerini/podscribe/internal/output"
 	"github.com/emiliopalmerini/podscribe/internal/render"
@@ -467,15 +469,17 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	renderReq := buildRenderRequest(input.UploadName, flags, diarize || flags.multiChannel, speakerNames)
 
 	var previousCompleted *jobstore.Record
-	if record, found, err := jobstore.Load(jobKey); err != nil {
+	cachedRecord, cacheFound, err := jobstore.Load(jobKey)
+	if err != nil {
 		return err
-	} else if found && !flags.retranscribe {
-		switch record.Status {
+	}
+	if cacheFound && !flags.retranscribe {
+		switch cachedRecord.Status {
 		case jobstore.StatusCompleted:
 			if submit {
-				return writeCachedSubmission(opts, record, cachePath, accountNamespace, namespaceSource)
+				return writeCachedSubmission(opts, cachedRecord, cachePath, accountNamespace, namespaceSource)
 			}
-			transcript, _, err := transcriptFromRaw(record.RawResponse, cachePath)
+			transcript, _, err := transcriptFromRaw(cachedRecord.RawResponse, cachePath)
 			if err != nil {
 				return err
 			}
@@ -492,10 +496,10 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 				ReusedCache:            true,
 			})
 		case jobstore.StatusPending, jobstore.StatusSubmitted:
-			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s is %s; use --retranscribe to submit a new request or import the webhook result", jobKey, record.Status))
+			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s is %s; use --retranscribe to submit a new request or import the webhook result", jobKey, cachedRecord.Status))
 		}
-	} else if found && record.Status == jobstore.StatusCompleted {
-		completed := record
+	} else if cacheFound && cachedRecord.Status == jobstore.StatusCompleted {
+		completed := cachedRecord
 		previousCompleted = &completed
 	}
 
@@ -505,10 +509,34 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	}
 	record := newJobRecord(jobKey, accountNamespace, rt.BaseURL, input.MediaHash, requestHash, remoteReq, renderReq, input.RecordSourcePath, recordRawOutPath)
 	if previousCompleted == nil {
-		cachePath, err = jobstore.Save(record)
+		if !cacheFound || cachedRecord.Status == jobstore.StatusFailed {
+			var claimed bool
+			cachePath, claimed, err = jobstore.Claim(record)
+			if err == nil && !claimed {
+				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s was claimed by another process; retry to use its cached result", jobKey))
+			}
+		} else {
+			var saved bool
+			cachePath, saved, err = jobstore.SaveIfUnchanged(record, cachedRecord.UpdatedAt)
+			if err == nil && !saved {
+				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s changed while preparing retranscription; retry", jobKey))
+			}
+		}
 		if err != nil {
 			return err
 		}
+	} else {
+		active := *previousCompleted
+		active.AttemptID = record.AttemptID
+		var saved bool
+		cachePath, saved, err = jobstore.SaveIfUnchanged(active, previousCompleted.UpdatedAt)
+		if err != nil {
+			return err
+		}
+		if !saved {
+			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s changed while preparing retranscription; retry", jobKey))
+		}
+		previousCompleted = &active
 	}
 
 	transcribeReq := buildTranscriptRequest(transcriptFile, flags, keyterms, diarize, speakers)
@@ -517,6 +545,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		transcribeReq.WebhookID = flags.webhookID
 		transcribeReq.WebhookMetadata = map[string]any{
 			"podscribe_job_key":           jobKey,
+			"podscribe_attempt_id":        record.AttemptID,
 			"podscribe_account_namespace": accountNamespace,
 		}
 		return submitWebhookTranscription(ctx, opts, client, input.SourceLabel, transcribeReq, input.Size, record, previousCompleted, transcribeOutputMeta{
@@ -555,9 +584,15 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 	record.RawResponse = append([]byte(nil), raw...)
 	record.LastErrorCode = ""
 	record.LastErrorMessage = ""
-	cachePath, err = jobstore.Save(record)
+	cachePath, saved, err := jobstore.UpdateIfAttempt(jobKey, record.AttemptID, func(current *jobstore.Record) bool {
+		*current = record
+		return true
+	})
 	if err != nil {
 		return err
+	}
+	if !saved {
+		return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s changed while saving its completed transcript; cached state was preserved", jobKey))
 	}
 	return writeTranscriptJSON(opts, flags, raw, transcribeOutputMeta{
 		JobKey:                 jobKey,
@@ -668,6 +703,7 @@ func newJobRecord(jobKey, accountNamespace, baseURL, mediaHash, requestHash stri
 		SchemaVersion:    jobstore.SchemaVersion,
 		JobKey:           jobKey,
 		Status:           jobstore.StatusPending,
+		AttemptID:        rand.Text(),
 		AccountNamespace: accountNamespace,
 		BaseURL:          strings.TrimRight(baseURL, "/"),
 		AudioSHA256:      mediaHash,
@@ -703,26 +739,45 @@ func submitWebhookTranscription(ctx context.Context, opts *rootOptions, provider
 		return apperr.New(apperr.CodeAPI, "ElevenLabs webhook response was empty")
 	}
 
-	if previousCompleted != nil {
-		record = *previousCompleted
-		record.WebhookRequestID = response.RequestID
-	} else {
-		record.Status = jobstore.StatusSubmitted
-		record.WebhookRequestID = response.RequestID
-		if response.TranscriptionID != nil {
-			record.TranscriptionID = *response.TranscriptionID
+	var updatedRecord jobstore.Record
+	cachePath, saved, err := jobstore.UpdateIfAttempt(record.JobKey, record.AttemptID, func(current *jobstore.Record) bool {
+		if previousCompleted == nil {
+			if current.Status == jobstore.StatusCompleted {
+				updatedRecord = *current
+				return false
+			}
+			current.Status = jobstore.StatusSubmitted
+			current.WebhookRequestID = response.RequestID
+			if response.TranscriptionID != nil {
+				current.TranscriptionID = *response.TranscriptionID
+			}
+		} else {
+			current.WebhookRequestID = response.RequestID
 		}
-	}
-	record.LastErrorCode = ""
-	record.LastErrorMessage = ""
-	cachePath, err := jobstore.Save(record)
+		current.LastErrorCode = ""
+		current.LastErrorMessage = ""
+		updatedRecord = *current
+		return true
+	})
 	if err != nil {
 		return err
 	}
+	if !saved {
+		current, found, loadErr := jobstore.Load(record.JobKey)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !found || current.Status != jobstore.StatusCompleted || current.AttemptID != record.AttemptID {
+			return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("transcription job %s changed while saving submission state; retry", record.JobKey))
+		}
+		updatedRecord = current
+	}
+	record = updatedRecord
 	meta.CachePath = cachePath
 
 	data := map[string]any{
 		"job_key":                  meta.JobKey,
+		"attempt_id":               record.AttemptID,
 		"account_namespace":        meta.AccountNamespace,
 		"account_namespace_source": meta.AccountNamespaceSource,
 		"cache_status":             meta.CacheStatus,
@@ -773,11 +828,17 @@ func shouldRecordTranscribeFailure(err error) bool {
 	}
 }
 
-func saveFailedJob(record jobstore.Record, err error) (string, error) {
-	record.Status = jobstore.StatusFailed
-	record.LastErrorCode = apperr.Code(err)
-	record.LastErrorMessage = output.Redact(apperr.Message(err))
-	return jobstore.Save(record)
+func saveFailedJob(record jobstore.Record, failure error) (string, error) {
+	path, _, saveErr := jobstore.UpdateIfAttempt(record.JobKey, record.AttemptID, func(current *jobstore.Record) bool {
+		if current.Status != jobstore.StatusPending {
+			return false
+		}
+		current.Status = jobstore.StatusFailed
+		current.LastErrorCode = apperr.Code(failure)
+		current.LastErrorMessage = output.Redact(apperr.Message(failure))
+		return true
+	})
+	return path, saveErr
 }
 
 func transcriptFromRaw(raw []byte, source string) (*sdk.Transcript, []byte, error) {
@@ -785,7 +846,7 @@ func transcriptFromRaw(raw []byte, source string) (*sdk.Transcript, []byte, erro
 		return nil, nil, apperr.New(apperr.CodeFilesystem, fmt.Sprintf("cached transcript at %s is missing raw response; use --retranscribe to submit a new request", source))
 	}
 	var transcript sdk.Transcript
-	if err := json.Unmarshal(raw, &transcript); err != nil {
+	if err := jsondecode.Unmarshal(raw, &transcript); err != nil {
 		return nil, nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("cached transcript at %s is not valid transcript JSON; use --retranscribe to submit a new request", source), err)
 	}
 	return &transcript, append([]byte(nil), raw...), nil
@@ -1111,7 +1172,7 @@ func readTranscriptInput(in io.Reader, args []string) (*sdk.Transcript, string, 
 	}
 
 	var transcript sdk.Transcript
-	decoder := json.NewDecoder(reader)
+	decoder := jsondecode.NewDecoder(reader)
 	if err := decoder.Decode(&transcript); err != nil {
 		return nil, "", apperr.Wrap(apperr.CodeInvalidInput, "transcript input is not valid JSON", err)
 	}
@@ -1459,7 +1520,7 @@ func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			jobKey, transcriptRaw, err := parseWebhookPayload(payload)
+			jobKey, attemptID, transcriptRaw, err := parseWebhookPayload(payload)
 			if err != nil {
 				return err
 			}
@@ -1469,6 +1530,9 @@ func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
 			}
 			if !found {
 				return apperr.New(apperr.CodeNotFound, fmt.Sprintf("no local job cache found for webhook job %s", jobKey))
+			}
+			if record.AttemptID != "" && attemptID != record.AttemptID {
+				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("webhook attempt does not match the active attempt for job %s", jobKey))
 			}
 			cachePath, err := jobstore.Path(jobKey)
 			if err != nil {
@@ -1492,16 +1556,43 @@ func newTranscriptImportWebhookCommand(opts *rootOptions) *cobra.Command {
 				return err
 			}
 
-			record.Status = jobstore.StatusCompleted
-			record.RawResponse = append([]byte(nil), raw...)
-			if transcript.TranscriptionID != "" {
-				record.TranscriptionID = transcript.TranscriptionID
-			}
-			record.LastErrorCode = ""
-			record.LastErrorMessage = ""
-			cachePath, err = jobstore.Save(record)
-			if err != nil {
-				return err
+			if record.AttemptID == "" {
+				record.Status = jobstore.StatusCompleted
+				record.RawResponse = append([]byte(nil), raw...)
+				if transcript.TranscriptionID != "" {
+					record.TranscriptionID = transcript.TranscriptionID
+				}
+				record.LastErrorCode = ""
+				record.LastErrorMessage = ""
+				var saved bool
+				cachePath, saved, err = jobstore.SaveIfUnchanged(record, record.UpdatedAt)
+				if err != nil {
+					return err
+				}
+				if !saved {
+					return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("webhook job %s changed while importing; cached state was preserved", jobKey))
+				}
+			} else {
+				var updated jobstore.Record
+				var saved bool
+				cachePath, saved, err = jobstore.UpdateIfAttempt(jobKey, attemptID, func(current *jobstore.Record) bool {
+					current.Status = jobstore.StatusCompleted
+					current.RawResponse = append([]byte(nil), raw...)
+					if transcript.TranscriptionID != "" {
+						current.TranscriptionID = transcript.TranscriptionID
+					}
+					current.LastErrorCode = ""
+					current.LastErrorMessage = ""
+					updated = *current
+					return true
+				})
+				if err != nil {
+					return err
+				}
+				if !saved {
+					return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("webhook attempt is no longer active for job %s", jobKey))
+				}
+				record = updated
 			}
 
 			if targetOut != "" {
@@ -1574,7 +1665,7 @@ func newRequestCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 			}
 			if opts.json {
 				var body any
-				if err := json.Unmarshal(raw, &body); err != nil {
+				if err := jsondecode.Unmarshal(raw, &body); err != nil {
 					body = string(raw)
 				}
 				return output.JSONSuccess(opts.out, body)
@@ -1836,20 +1927,21 @@ func readPayloadArg(in io.Reader, arg string) ([]byte, error) {
 	return b, nil
 }
 
-func parseWebhookPayload(payload []byte) (string, []byte, error) {
+func parseWebhookPayload(payload []byte) (string, string, []byte, error) {
 	var value any
-	if err := json.Unmarshal(payload, &value); err != nil {
-		return "", nil, apperr.Wrap(apperr.CodeInvalidInput, "webhook payload is not valid JSON", err)
+	if err := jsondecode.Unmarshal(payload, &value); err != nil {
+		return "", "", nil, apperr.Wrap(apperr.CodeInvalidInput, "webhook payload is not valid JSON", err)
 	}
 	jobKey := findStringField(value, "podscribe_job_key")
 	if jobKey == "" {
-		return "", nil, apperr.New(apperr.CodeInvalidInput, "webhook payload does not include podscribe_job_key metadata")
+		return "", "", nil, apperr.New(apperr.CodeInvalidInput, "webhook payload does not include podscribe_job_key metadata")
 	}
+	attemptID := findStringField(value, "podscribe_attempt_id")
 	raw, ok := findTranscriptObject(value)
 	if !ok {
-		return "", nil, apperr.New(apperr.CodeInvalidInput, "webhook payload does not include a transcript object")
+		return "", "", nil, apperr.New(apperr.CodeInvalidInput, "webhook payload does not include a transcript object")
 	}
-	return jobKey, raw, nil
+	return jobKey, attemptID, raw, nil
 }
 
 func findStringField(value any, key string) string {
@@ -1875,7 +1967,7 @@ func findStringField(value any, key string) string {
 		trimmed := strings.TrimSpace(v)
 		if strings.HasPrefix(trimmed, "{") {
 			var nested any
-			if err := json.Unmarshal([]byte(trimmed), &nested); err == nil {
+			if err := jsondecode.Unmarshal([]byte(trimmed), &nested); err == nil {
 				return findStringField(nested, key)
 			}
 		}

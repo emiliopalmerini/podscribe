@@ -27,7 +27,7 @@ type transcribeCapture struct {
 }
 
 func TestTranscribeWritesNormalizedJSONAndDirectlyUploadsVideo(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	t.Setenv("PATH", t.TempDir())
 	video := filepath.Join(t.TempDir(), "episode.mp4")
@@ -72,6 +72,9 @@ func TestTranscribeWritesNormalizedJSONAndDirectlyUploadsVideo(t *testing.T) {
 	if entries[0].Record.InputContract != jobstore.PreparedMediaInputContract {
 		t.Fatalf("input contract = %q", entries[0].Record.InputContract)
 	}
+	if entries[0].Record.AttemptID == "" {
+		t.Fatal("cached record has no attempt ID")
+	}
 	if entries[0].Record.RemoteRequest.FileFormat != "other" || entries[0].Record.RemoteRequest.UseMultiChannel {
 		t.Fatalf("remote request = %+v", entries[0].Record.RemoteRequest)
 	}
@@ -81,7 +84,7 @@ func TestTranscribeWritesNormalizedJSONAndDirectlyUploadsVideo(t *testing.T) {
 }
 
 func TestTranscribeStdinUsesExactInputNameAndCleansSpool(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	tempDir := t.TempDir()
 	t.Setenv("TMPDIR", tempDir)
@@ -117,7 +120,7 @@ func TestTranscribeStdinUsesExactInputNameAndCleansSpool(t *testing.T) {
 }
 
 func TestTranscribeRejectsEmptyStdin(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	capture := &transcribeCapture{}
 	server := newPreparedMediaServer(t, capture)
@@ -157,7 +160,7 @@ func TestTranscribeValidatesArgumentsAndAuthBeforeReadingStdin(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			setCLITestHome(t)
 			t.Setenv("ELEVENLABS_API_KEY", "")
 			in := &countingReader{data: []byte("must not be read")}
 			var stdout, stderr bytes.Buffer
@@ -172,7 +175,7 @@ func TestTranscribeValidatesArgumentsAndAuthBeforeReadingStdin(t *testing.T) {
 }
 
 func TestTranscribeRejectsInvalidRemoteAuthBeforeReadingStdin(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/user" {
@@ -201,7 +204,7 @@ func TestTranscribeRejectsInvalidRemoteAuthBeforeReadingStdin(t *testing.T) {
 }
 
 func TestTranscribeRejectsOutputDirectoryBeforeReadingStdin(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	outDir := t.TempDir()
 	in := &countingReader{data: []byte("must not be read")}
 	var stdout, stderr bytes.Buffer
@@ -220,7 +223,7 @@ func TestTranscribeRejectsOutputDirectoryBeforeReadingStdin(t *testing.T) {
 }
 
 func TestTranscribeOutWritesSameJSONAndLeavesStdoutEmpty(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	media := filepath.Join(t.TempDir(), "episode.mp3")
 	if err := os.WriteFile(media, []byte("prepared audio"), 0o644); err != nil {
@@ -281,7 +284,7 @@ func TestTranscribeOutWritesSameJSONAndLeavesStdoutEmpty(t *testing.T) {
 }
 
 func TestTranscribeSendsPreparedMultichannelOptions(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	media := filepath.Join(t.TempDir(), "episode.pcm")
 	if err := os.WriteFile(media, []byte("prepared PCM"), 0o644); err != nil {
@@ -323,7 +326,7 @@ func TestTranscribeSendsPreparedMultichannelOptions(t *testing.T) {
 }
 
 func TestTranscribeCachesBeforeWritingToBrokenPipe(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	media := filepath.Join(t.TempDir(), "episode.mp3")
 	if err := os.WriteFile(media, []byte("prepared audio"), 0o644); err != nil {

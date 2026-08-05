@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
+	"github.com/emiliopalmerini/podscribe/internal/jsondecode"
 )
 
 const (
@@ -53,6 +54,7 @@ type Record struct {
 	SchemaVersion    int             `json:"schema_version"`
 	JobKey           string          `json:"job_key"`
 	Status           string          `json:"status"`
+	AttemptID        string          `json:"attempt_id,omitempty"`
 	AccountNamespace string          `json:"account_namespace"`
 	BaseURL          string          `json:"base_url"`
 	AudioSHA256      string          `json:"audio_sha256"`
@@ -83,6 +85,19 @@ type InputTrack struct {
 type Entry struct {
 	Path   string
 	Record Record
+}
+
+type pathRecord struct {
+	JobKey        string `json:"job_key"`
+	Status        string `json:"status"`
+	SourcePath    string `json:"source_path"`
+	OutputPath    string `json:"output_path"`
+	RawOutputPath string `json:"raw_output_path"`
+}
+
+type comparablePath struct {
+	clean     string
+	canonical string
 }
 
 func Root() (string, error) {
@@ -117,7 +132,7 @@ func Load(jobKey string) (Record, bool, error) {
 		return Record{}, false, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read job cache at %s", path), err)
 	}
 	var record Record
-	if err := json.Unmarshal(b, &record); err != nil {
+	if err := jsondecode.Unmarshal(b, &record); err != nil {
 		return Record{}, true, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not parse job cache at %s", path), err)
 	}
 	return record, true, nil
@@ -147,7 +162,7 @@ func List() ([]Entry, error) {
 			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read job cache at %s", path), err)
 		}
 		var record Record
-		if err := json.Unmarshal(b, &record); err != nil {
+		if err := jsondecode.Unmarshal(b, &record); err != nil {
 			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not parse job cache at %s", path), err)
 		}
 		entries = append(entries, Entry{Path: path, Record: record})
@@ -163,46 +178,74 @@ func FindCompletedByPath(path string) ([]Entry, error) {
 	if path == "" {
 		return nil, apperr.New(apperr.CodeInvalidInput, "path cannot be empty")
 	}
-	entries, err := List()
+	target := newComparablePath(path)
+	root, err := Root()
 	if err != nil {
 		return nil, err
 	}
+	dirEntries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read job cache directory %s", root), err)
+	}
+
 	matches := make([]Entry, 0)
-	for _, entry := range entries {
-		if entry.Record.Status != StatusCompleted {
+	for _, dirEntry := range dirEntries {
+		if dirEntry.IsDir() || !strings.HasSuffix(dirEntry.Name(), ".json") {
 			continue
 		}
-		if recordMatchesPath(entry.Record, path) {
-			matches = append(matches, entry)
+		cachePath := filepath.Join(root, dirEntry.Name())
+		b, err := os.ReadFile(cachePath)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not read job cache at %s", cachePath), err)
 		}
+		var metadata pathRecord
+		if err := jsondecode.Unmarshal(b, &metadata); err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not parse job cache at %s", cachePath), err)
+		}
+		if metadata.Status != StatusCompleted || !metadata.matchesPath(target) {
+			continue
+		}
+		var record Record
+		if err := jsondecode.Unmarshal(b, &record); err != nil {
+			return nil, apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not parse job cache at %s", cachePath), err)
+		}
+		matches = append(matches, Entry{Path: cachePath, Record: record})
 	}
+	sort.Slice(matches, func(i, j int) bool {
+		return matches[i].Record.JobKey < matches[j].Record.JobKey
+	})
 	return matches, nil
 }
 
-func recordMatchesPath(record Record, path string) bool {
-	for _, candidate := range []string{record.SourcePath, record.OutputPath, record.RawOutputPath} {
-		if samePath(candidate, path) {
+func (r pathRecord) matchesPath(target comparablePath) bool {
+	for _, candidate := range []string{r.SourcePath, r.OutputPath, r.RawOutputPath} {
+		if newComparablePath(candidate).equals(target) {
 			return true
 		}
 	}
 	return false
 }
 
-func samePath(a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
+func newComparablePath(path string) comparablePath {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return comparablePath{}
+	}
+	comparable := comparablePath{clean: filepath.Clean(path)}
+	if canonical, err := canonicalAbs(path); err == nil {
+		comparable.canonical = canonical
+	}
+	return comparable
+}
+
+func (p comparablePath) equals(other comparablePath) bool {
+	if p.clean == "" || other.clean == "" {
 		return false
 	}
-	if filepath.Clean(a) == filepath.Clean(b) {
-		return true
-	}
-	absA, errA := canonicalAbs(a)
-	absB, errB := canonicalAbs(b)
-	if errA == nil && errB == nil && absA == absB {
-		return true
-	}
-	return false
+	return p.clean == other.clean || p.canonical != "" && p.canonical == other.canonical
 }
 
 func canonicalAbs(path string) (string, error) {
@@ -218,15 +261,150 @@ func canonicalAbs(path string) (string, error) {
 }
 
 func Save(record Record) (string, error) {
-	if err := validateJobKey(record.JobKey); err != nil {
-		return "", err
-	}
-	root, err := Root()
+	lock, lockPath, err := acquireJobLock(record.JobKey)
 	if err != nil {
 		return "", err
 	}
+	path, saveErr := saveRecord(record)
+	if err := releaseJobLock(lock, lockPath, saveErr); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func Claim(record Record) (string, bool, error) {
+	lock, lockPath, err := acquireJobLock(record.JobKey)
+	if err != nil {
+		return "", false, err
+	}
+	path, err := Path(record.JobKey)
+	claimed := false
+	if err == nil {
+		var existing Record
+		var found bool
+		existing, found, err = Load(record.JobKey)
+		if err == nil && (!found || existing.Status == StatusFailed) {
+			path, err = saveRecord(record)
+			claimed = err == nil
+		}
+	}
+	if err := releaseJobLock(lock, lockPath, err); err != nil {
+		return "", false, err
+	}
+	return path, claimed, nil
+}
+
+func UpdateIfAttempt(jobKey, attemptID string, update func(*Record) bool) (string, bool, error) {
+	if strings.TrimSpace(attemptID) == "" {
+		return "", false, apperr.New(apperr.CodeInvalidInput, "attempt ID cannot be empty")
+	}
+	if update == nil {
+		return "", false, apperr.New(apperr.CodeInvalidInput, "attempt update cannot be nil")
+	}
+	lock, lockPath, err := acquireJobLock(jobKey)
+	if err != nil {
+		return "", false, err
+	}
+	path, err := Path(jobKey)
+	saved := false
+	if err == nil {
+		var existing Record
+		var found bool
+		existing, found, err = Load(jobKey)
+		if err == nil && found && existing.AttemptID == attemptID && update(&existing) {
+			path, err = saveRecord(existing)
+			saved = err == nil
+		}
+	}
+	if err := releaseJobLock(lock, lockPath, err); err != nil {
+		return "", false, err
+	}
+	return path, saved, nil
+}
+
+func SaveIfUnchanged(record Record, expectedUpdatedAt time.Time) (string, bool, error) {
+	lock, lockPath, err := acquireJobLock(record.JobKey)
+	if err != nil {
+		return "", false, err
+	}
+	path, err := Path(record.JobKey)
+	saved := false
+	if err == nil {
+		var existing Record
+		var found bool
+		existing, found, err = Load(record.JobKey)
+		if err == nil && found && existing.UpdatedAt.Equal(expectedUpdatedAt) {
+			path, err = saveRecord(record)
+			saved = err == nil
+		}
+	}
+	if err := releaseJobLock(lock, lockPath, err); err != nil {
+		return "", false, err
+	}
+	return path, saved, nil
+}
+
+func acquireJobLock(jobKey string) (*os.File, string, error) {
+	path, err := Path(jobKey)
+	if err != nil {
+		return nil, "", err
+	}
+	root := filepath.Dir(path)
 	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not create job cache directory %s", root), err)
+		return nil, "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not create job cache directory %s", root), err)
+	}
+	lockPath := filepath.Join(root, "."+jobKey+".lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not open job cache lock %s", lockPath), err)
+	}
+	if err := lock.Chmod(0o600); err != nil {
+		_ = lock.Close()
+		return nil, "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not set permissions on %s", lockPath), err)
+	}
+	if err := lockFile(lock); err != nil {
+		_ = lock.Close()
+		return nil, "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not lock job cache at %s", lockPath), err)
+	}
+	return lock, lockPath, nil
+}
+
+func releaseJobLock(lock *os.File, lockPath string, operationErr error) error {
+	unlockErr := unlockFile(lock)
+	closeErr := lock.Close()
+	if operationErr != nil {
+		return operationErr
+	}
+	if unlockErr != nil && closeErr != nil {
+		return apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not release job cache lock %s (unlock: %v)", lockPath, unlockErr), closeErr)
+	}
+	return nil
+}
+
+func saveRecord(record Record) (string, error) {
+	path, tmpPath, err := prepareSave(record)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+	if err := os.Rename(tmpPath, path); err != nil {
+		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not save job cache to %s", path), err)
+	}
+	return path, nil
+}
+
+func prepareSave(record Record) (string, string, error) {
+	if err := validateJobKey(record.JobKey); err != nil {
+		return "", "", err
+	}
+	root, err := Root()
+	if err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not create job cache directory %s", root), err)
 	}
 	record.SchemaVersion = SchemaVersion
 	now := time.Now().UTC()
@@ -239,37 +417,38 @@ func Save(record Record) (string, error) {
 		record.CompletedAt = &completedAt
 	}
 
-	b, err := json.MarshalIndent(record, "", "  ")
+	b, err := json.Marshal(record)
 	if err != nil {
-		return "", apperr.Wrap(apperr.CodeUnexpected, "could not encode job cache", err)
+		return "", "", apperr.Wrap(apperr.CodeUnexpected, "could not encode job cache", err)
 	}
 	b = append(b, '\n')
 
 	path := filepath.Join(root, record.JobKey+".json")
 	tmp, err := os.CreateTemp(root, "."+record.JobKey+".*.tmp")
 	if err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not create temp job cache in %s", root), err)
+		return "", "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not create temp job cache in %s", root), err)
 	}
 	tmpPath := tmp.Name()
+	keepTemp := false
 	defer func() {
-		_ = os.Remove(tmpPath)
+		if !keepTemp {
+			_ = os.Remove(tmpPath)
+		}
 	}()
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not set permissions on %s", tmpPath), err)
+		return "", "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not set permissions on %s", tmpPath), err)
 	}
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write job cache to %s", tmpPath), err)
+		return "", "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not write job cache to %s", tmpPath), err)
 	}
 	if err := tmp.Close(); err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not close job cache temp file %s", tmpPath), err)
+		return "", "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not close job cache temp file %s", tmpPath), err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return "", apperr.Wrap(apperr.CodeFilesystem, fmt.Sprintf("could not save job cache to %s", path), err)
-	}
-	return path, nil
+	keepTemp = true
+	return path, tmpPath, nil
 }
 
 func validateJobKey(jobKey string) error {

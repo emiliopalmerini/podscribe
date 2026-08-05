@@ -17,7 +17,7 @@ import (
 )
 
 func TestDoctorJSONWithoutAuth(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 
 	var stdout, stderr bytes.Buffer
@@ -45,7 +45,7 @@ func TestDoctorJSONWithoutAuth(t *testing.T) {
 }
 
 func TestCLIUsageErrorsAreInvalidInput(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	for _, args := range [][]string{{"unknown-command"}, {"--unknown-flag"}, {"doctor", "unexpected"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
@@ -115,7 +115,7 @@ func TestTranscriptRenderRejectsJSONStatusMode(t *testing.T) {
 }
 
 func TestTranscriptGetWritesNormalizedJSON(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/speech-to-text/transcripts/tx_123" {
@@ -137,7 +137,7 @@ func TestTranscriptGetWritesNormalizedJSON(t *testing.T) {
 }
 
 func TestTranscriptLocateUsesNeutralSourceAndExplicitJobKey(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	source := filepath.Join(t.TempDir(), "episode.mp4")
 	if _, err := jobstore.Save(jobstore.Record{
 		JobKey:     "locate-source",
@@ -187,7 +187,7 @@ func TestTranscriptLocateHasNoClippingFlags(t *testing.T) {
 }
 
 func TestSubmitAndImportWebhookCompleteCache(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	t.Setenv("ELEVENLABS_API_KEY", "")
 	media := filepath.Join(t.TempDir(), "episode.mp3")
 	if err := os.WriteFile(media, []byte("prepared audio"), 0o644); err != nil {
@@ -239,14 +239,23 @@ func TestSubmitAndImportWebhookCompleteCache(t *testing.T) {
 	}
 	var submitted struct {
 		Data struct {
-			JobKey string `json:"job_key"`
+			JobKey    string `json:"job_key"`
+			AttemptID string `json:"attempt_id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &submitted); err != nil || submitted.Data.JobKey == "" {
+	if err := json.Unmarshal(stdout.Bytes(), &submitted); err != nil || submitted.Data.JobKey == "" || submitted.Data.AttemptID == "" {
 		t.Fatalf("submit JSON = %q, err=%v", stdout.String(), err)
 	}
 
-	payload := `{"webhook_metadata":{"podscribe_job_key":"` + submitted.Data.JobKey + `"},"data":` + preparedTranscriptJSON + `}`
+	stalePayload := `{"webhook_metadata":{"podscribe_job_key":"` + submitted.Data.JobKey + `","podscribe_attempt_id":"stale-attempt"},"data":` + preparedTranscriptJSON + `}`
+	stdout.Reset()
+	stderr.Reset()
+	err = Execute(context.Background(), []string{"--json", "transcripts", "import-webhook", "-"}, strings.NewReader(stalePayload), &stdout, &stderr, "test")
+	if err == nil || apperr.Code(err) != apperr.CodeInvalidInput {
+		t.Fatalf("stale import error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+	}
+
+	payload := `{"webhook_metadata":{"podscribe_job_key":"` + submitted.Data.JobKey + `","podscribe_attempt_id":"` + submitted.Data.AttemptID + `"},"data":` + preparedTranscriptJSON + `}`
 	stdout.Reset()
 	stderr.Reset()
 	err = Execute(context.Background(), []string{"--json", "transcripts", "import-webhook", "-"}, strings.NewReader(payload), &stdout, &stderr, "test")
@@ -270,7 +279,7 @@ func TestSubmitAndImportWebhookCompleteCache(t *testing.T) {
 }
 
 func TestTranscribeRejectsOutputPathMatchingSource(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	setCLITestHome(t)
 	media := filepath.Join(t.TempDir(), "episode.mp3")
 	original := []byte("prepared audio")
 	if err := os.WriteFile(media, original, 0o644); err != nil {
@@ -285,4 +294,12 @@ func TestTranscribeRejectsOutputPathMatchingSource(t *testing.T) {
 	if readErr != nil || !bytes.Equal(got, original) {
 		t.Fatalf("source changed: %q, %v", got, readErr)
 	}
+}
+
+func setCLITestHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
 }

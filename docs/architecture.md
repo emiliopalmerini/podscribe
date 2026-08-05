@@ -36,12 +36,12 @@ The synchronous flow is:
 3. Resolve or spool the prepared input and open its seekable bytes.
 4. Hash that open input and compute the request and job identities.
 5. Return a completed cached transcript when available.
-6. Save a pending record before provider submission.
+6. Claim the job and save a pending record before provider submission.
 7. Upload the prepared bytes with the logical filename.
 8. Normalize the provider response and save the completed cache record.
 9. Write transcript JSON to stdout or atomically to `--out`.
 
-The cache write precedes downstream output. A broken consumer cannot turn a successful paid request into an automatic retranscription.
+The cache write precedes downstream output. A broken consumer cannot turn a successful paid request into an automatic retranscription. All writes use a per-job OS file lock. Missing and failed jobs are claimed with a status check under that lock, so concurrent processes cannot submit the same paid request. Each provider attempt has a random persisted ID; later state transitions update the latest record only while that attempt still owns the job. Locks are held only while checking and writing local state and are released automatically if the process exits.
 
 `transcribe` owns stdout: success is exactly one normalized transcript JSON object followed by a newline. Diagnostics are written to stderr and are suppressed by `--quiet`. Global status-envelope `--json` is rejected for `transcribe` and transcript render filters.
 
@@ -57,6 +57,8 @@ Both fields are part of the stored remote request and request hash.
 
 Records remain in `~/.podscribe/jobs/v1` with schema version 1 so existing JSON can still be decoded. Deprecated `InputTrack` and output-path fields remain in the model for old records, but new jobs do not populate multitrack metadata.
 
+New records use compact JSON with a trailing newline. Existing indented records remain readable. Path lookup first decodes only status and path metadata from each record, then fully decodes matching transcripts; `List` continues to fully validate every record.
+
 New jobs use the `podscribe:prepared-media:v2` input contract in their job key. This separates direct prepared-byte uploads from every legacy preprocessing identity. The separation is required for old video jobs, which hashed an original video while uploading extracted audio; those jobs are not equivalent to uploading the original video directly.
 
 Legacy records remain available to cache-backed transcript commands. Records with source or output paths can be selected by path. Legacy stdin and multitrack records generally have no durable source path and require an explicit job key.
@@ -69,4 +71,4 @@ Legacy records remain available to cache-backed transcript commands. Records wit
 
 ## Async Flow
 
-`submit` owns asynchronous webhook submission and receipt output. It uses the same prepared-input and cache identity rules as `transcribe`, then stores pending/submitted metadata. `transcripts import-webhook` validates the returned payload, saves its normalized transcript into the existing record, and marks the job completed.
+`submit` owns asynchronous webhook submission and receipt output. It uses the same prepared-input and cache identity rules as `transcribe`, then stores pending/submitted metadata. The job and attempt IDs are sent as webhook metadata. `transcripts import-webhook` rejects stale attempts, merges the normalized transcript into the latest record under the job lock, and marks the job completed.
