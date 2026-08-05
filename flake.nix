@@ -25,7 +25,7 @@
         let
           pkgs = import nixpkgs { inherit system; };
           version = self.shortRev or self.dirtyShortRev or "dirty";
-          podscribe = pkgs.buildGoModule {
+          podscribe = pkgs.buildGo126Module {
             pname = "podscribe";
             inherit version;
 
@@ -87,7 +87,7 @@
         {
           default = pkgs.mkShell {
             packages = [
-              pkgs.go
+              pkgs.go_1_26
               pkgs.goreleaser
               pkgs.nixfmt
             ];

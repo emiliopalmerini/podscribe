@@ -1,6 +1,6 @@
 module github.com/emiliopalmerini/podscribe
 
-go 1.23
+go 1.26.5
 
 require (
 	github.com/emiliopalmerini/elevenlabs-go v0.4.0
