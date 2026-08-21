@@ -30,7 +30,7 @@
             inherit version;
 
             src = ./.;
-            vendorHash = "sha256-/a6GQRsxJW1iGAIB8NFq6Vj+B76DqE8K7t9TNEBqWMc=";
+            vendorHash = "sha256-a6j7Vlqvcl08LyMgvUMNiqNiELiaUJbF8pqoThSUVvw=";
 
             subPackages = [ "cmd/podscribe" ];
             ldflags = [

@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`podscribe` is a Go CLI for transcription and transcript data with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and output orchestration, `internal/config` for auth and local config, `internal/elevenlabs` for API requests and upload helpers, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown and subtitle transformations, `internal/locate` for text-to-timestamp lookup, `internal/output` for JSON status envelopes, and `internal/transcription` for provider interfaces. Media extraction, conversion, probing, merging, synchronization, and clipping are explicitly outside the repository boundary. Podscribe must never execute or depend on `ffmpeg` or `ffprobe`; callers can compose optional external tools through pipes. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
+`podscribe` is a Go CLI for transcription and transcript data with ElevenLabs. The executable entrypoint is `cmd/podscribe/main.go`; most behavior lives under `internal/`. Key packages are `internal/cli` for Cobra commands and output orchestration, `internal/config` for secret-free provider profiles, `internal/credentials` for OS-keychain access, `internal/providers` for provider construction, `internal/elevenlabs` for API requests and upload helpers, `internal/jobstore` for transcript cache/resume records, `internal/render` for Markdown and subtitle transformations, `internal/locate` for text-to-timestamp lookup, `internal/output` for JSON status envelopes, and `internal/transcription` for provider interfaces. Media extraction, conversion, probing, merging, synchronization, and clipping are explicitly outside the repository boundary. Podscribe must never execute or depend on `ffmpeg` or `ffprobe`; callers can compose optional external tools through pipes. Architecture notes live in `docs/architecture.md`. Generated binaries and release artifacts belong in `bin/` or `dist/` and are ignored.
 
 ## Build, Test, and Development Commands
 
@@ -30,4 +30,4 @@ Recent history uses short, imperative, sentence-case subjects such as `Add trans
 
 ## Security & Configuration Tips
 
-Never commit `.env`, API keys, transcripts with sensitive content, or local cache data. Use `.env.example` for documenting variables and prefer `ELEVENLABS_API_KEY` or `--api-key` for local testing. Check new errors and logs for accidental secret exposure.
+Never commit `.env`, API keys, transcripts with sensitive content, or local cache data. Use `.env.example` for documenting variables, `ELEVENLABS_API_KEY` for headless testing, and the injected credential store in unit tests. API-key and base-URL flags are intentionally unsupported. Check new errors, raw responses, and logs for accidental secret exposure.

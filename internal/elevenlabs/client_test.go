@@ -344,6 +344,50 @@ func TestRawGetRejectsAbsoluteURL(t *testing.T) {
 	}
 }
 
+func TestRawGetRefusesCrossOriginRedirect(t *testing.T) {
+	targetRequests := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetRequests++
+		if key := r.Header.Get("xi-api-key"); key != "" {
+			t.Fatalf("redirect leaked xi-api-key %q", key)
+		}
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/target", http.StatusFound)
+	}))
+	defer source.Close()
+
+	client := NewClient(source.URL, "test-key")
+	client.HTTPClient = source.Client()
+	if _, err := client.RawGet(context.Background(), "/v1/source"); err == nil {
+		t.Fatal("RawGet() error = nil")
+	}
+	if targetRequests != 0 {
+		t.Fatalf("redirect target requests = %d, want 0", targetRequests)
+	}
+}
+
+func TestValidateBaseURLRequiresHTTPSOutsideLoopback(t *testing.T) {
+	for _, raw := range []string{
+		"http://api.example.com",
+		"ftp://api.example.com",
+		"https://user@example.com",
+		"https://api.example.com/path",
+		"https://api.example.com?debug=true",
+		"https://api.example.com#fragment",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			if err := validateBaseURL(raw); err == nil {
+				t.Fatalf("validateBaseURL(%q) error = nil", raw)
+			}
+		})
+	}
+	if err := validateBaseURL("http://127.0.0.1:8080"); err != nil {
+		t.Fatalf("loopback URL rejected: %v", err)
+	}
+}
+
 func TestRawGetRetriesConnectionErrors(t *testing.T) {
 	var attempts int
 	client := NewClient("https://api.example", "test-key")

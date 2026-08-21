@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,28 +15,34 @@ import (
 
 	sdk "github.com/emiliopalmerini/elevenlabs-go/elevenlabs"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/emiliopalmerini/podscribe/internal/apperr"
 	"github.com/emiliopalmerini/podscribe/internal/config"
+	"github.com/emiliopalmerini/podscribe/internal/credentials"
 	elclient "github.com/emiliopalmerini/podscribe/internal/elevenlabs"
 	"github.com/emiliopalmerini/podscribe/internal/filewrite"
 	"github.com/emiliopalmerini/podscribe/internal/jobstore"
 	"github.com/emiliopalmerini/podscribe/internal/jsondecode"
 	"github.com/emiliopalmerini/podscribe/internal/locate"
 	"github.com/emiliopalmerini/podscribe/internal/output"
+	"github.com/emiliopalmerini/podscribe/internal/providers"
 	"github.com/emiliopalmerini/podscribe/internal/render"
 	"github.com/emiliopalmerini/podscribe/internal/transcription"
 )
 
 type rootOptions struct {
-	json    bool
-	quiet   bool
-	apiKey  string
-	baseURL string
-	version string
-	in      io.Reader
-	out     io.Writer
-	errOut  io.Writer
+	json             bool
+	quiet            bool
+	profile          string
+	version          string
+	in               io.Reader
+	out              io.Writer
+	errOut           io.Writer
+	credentialStore  credentials.Store
+	endpointOverride string
+	readSecret       func(io.Reader, io.Writer) (string, error)
+	activeSecrets    []string
 }
 
 func (o *rootOptions) diagnosticsEnabled() bool {
@@ -43,7 +50,14 @@ func (o *rootOptions) diagnosticsEnabled() bool {
 }
 
 func Execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, version string) error {
-	opts := &rootOptions{version: version, in: in, out: out, errOut: errOut}
+	return execute(ctx, args, in, out, errOut, version, credentials.NewKeyring(), "", readSecretTTY)
+}
+
+func execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, version string, store credentials.Store, endpointOverride string, readSecret func(io.Reader, io.Writer) (string, error)) error {
+	opts := &rootOptions{
+		version: version, in: in, out: out, errOut: errOut,
+		credentialStore: store, endpointOverride: endpointOverride, readSecret: readSecret,
+	}
 	if rootBoolFlag(args, "version", "v") && rootBoolFlag(args, "json", "") {
 		return output.JSONSuccess(out, map[string]any{"version": version})
 	}
@@ -58,9 +72,9 @@ func Execute(ctx context.Context, args []string, in io.Reader, out, errOut io.Wr
 		return nil
 	}
 	if opts.json {
-		_ = output.JSONError(out, err)
+		_ = output.JSONErrorWithSecrets(out, err, opts.activeSecrets...)
 	} else {
-		output.HumanError(errOut, err)
+		output.HumanErrorWithSecrets(errOut, err, opts.activeSecrets...)
 	}
 	return err
 }
@@ -97,10 +111,10 @@ func newRootCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 	cmd.SetVersionTemplate("podscribe {{.Version}}\n")
 	cmd.PersistentFlags().BoolVar(&opts.json, "json", false, "emit machine-readable JSON on stdout")
 	cmd.PersistentFlags().BoolVar(&opts.quiet, "quiet", false, "suppress progress and non-error diagnostics")
-	cmd.PersistentFlags().StringVar(&opts.apiKey, "api-key", "", "ElevenLabs API key for this invocation")
-	cmd.PersistentFlags().StringVar(&opts.baseURL, "base-url", "", "ElevenLabs API base URL")
+	cmd.PersistentFlags().StringVar(&opts.profile, "profile", "", "configuration profile to use")
 
 	cmd.AddCommand(newInitCommand(opts))
+	cmd.AddCommand(newLogoutCommand(opts))
 	cmd.AddCommand(newDoctorCommand(ctx, opts))
 	cmd.AddCommand(newTranscribeCommand(ctx, opts))
 	cmd.AddCommand(newSubmitCommand(ctx, opts))
@@ -141,13 +155,13 @@ func rootBoolFlag(args []string, name, shorthand string) bool {
 			continue
 		case "--json=true", "--json=false", "--quiet=true", "--quiet=false", "--version=true", "--version=false":
 			continue
-		case "--api-key", "--base-url":
+		case "--profile":
 			i++
 			if i >= len(args) {
 				return false
 			}
 		default:
-			if strings.HasPrefix(arg, "--api-key=") || strings.HasPrefix(arg, "--base-url=") {
+			if strings.HasPrefix(arg, "--profile=") {
 				continue
 			}
 			return false
@@ -157,27 +171,34 @@ func rootBoolFlag(args []string, name, shorthand string) bool {
 }
 
 func newInitCommand(opts *rootOptions) *cobra.Command {
-	var apiKey string
-	var baseURL string
+	var provider string
+	var region string
 	cmd := &cobra.Command{
-		Use:   "init --api-key <key>",
-		Short: "Store local ElevenLabs configuration",
+		Use:   "init",
+		Short: "Configure a provider profile and store its credential in the OS keychain",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(apiKey) == "" {
-				return apperr.New(apperr.CodeInvalidInput, "provide --api-key")
+			secret, err := opts.readSecret(opts.in, opts.errOut)
+			if err != nil {
+				return err
 			}
-			if strings.TrimSpace(baseURL) == "" {
-				baseURL = config.DefaultBaseURL
+			profileName := strings.TrimSpace(opts.profile)
+			if profileName == "" {
+				profileName = config.DefaultProfile
 			}
-			path, err := config.Save(config.Config{APIKey: strings.TrimSpace(apiKey), BaseURL: strings.TrimSpace(baseURL)})
+			path, err := config.SaveProfile(opts.credentialStore, profileName, config.Profile{
+				Provider: provider,
+				Region:   region,
+			}, secret)
 			if err != nil {
 				return err
 			}
 			data := map[string]any{
 				"config_path": path,
-				"base_url":    strings.TrimSpace(baseURL),
-				"api_key":     "[REDACTED]",
+				"profile":     profileName,
+				"provider":    provider,
+				"region":      region,
+				"credential":  "stored_in_keychain",
 			}
 			if opts.json {
 				return output.JSONSuccess(opts.out, data)
@@ -186,9 +207,75 @@ func newInitCommand(opts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&apiKey, "api-key", "", "ElevenLabs API key to store")
-	cmd.Flags().StringVar(&baseURL, "base-url", config.DefaultBaseURL, "ElevenLabs API base URL to store")
+	cmd.Flags().StringVar(&provider, "provider", config.ProviderElevenLabs, "transcription provider")
+	cmd.Flags().StringVar(&region, "region", config.DefaultRegion, "provider data region")
 	return cmd
+}
+
+func readSecretTTY(in io.Reader, prompt io.Writer) (string, error) {
+	file, ok := in.(*os.File)
+	if !ok || !term.IsTerminal(int(file.Fd())) {
+		return "", apperr.New(apperr.CodeInvalidInput, "init requires a terminal; use ELEVENLABS_API_KEY in headless environments")
+	}
+	fmt.Fprint(prompt, "ElevenLabs API key: ")
+	secret, err := term.ReadPassword(int(file.Fd()))
+	fmt.Fprintln(prompt)
+	if err != nil {
+		return "", apperr.Wrap(apperr.CodeInvalidInput, "could not read API key from terminal", err)
+	}
+	if strings.TrimSpace(string(secret)) == "" {
+		return "", apperr.New(apperr.CodeInvalidInput, "API key must not be empty")
+	}
+	return string(secret), nil
+}
+
+func newLogoutCommand(opts *rootOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "logout",
+		Short: "Delete a profile credential from the OS keychain",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rt, err := resolveRuntime(opts)
+			if err != nil {
+				return err
+			}
+			err = opts.credentialStore.Delete(credentials.Account(rt.Provider, rt.ProfileName))
+			if err != nil && !errors.Is(err, credentials.ErrNotFound) {
+				return apperr.Wrap(apperr.CodeConfig, "could not delete credential from OS keychain", err)
+			}
+			data := map[string]any{
+				"profile":  rt.ProfileName,
+				"provider": rt.Provider,
+				"deleted":  err == nil,
+			}
+			if rt.CredentialSource == "env" {
+				data["environment_override"] = config.EnvElevenLabsAPIKey
+			}
+			if opts.json {
+				return output.JSONSuccess(opts.out, data)
+			}
+			if err == nil {
+				fmt.Fprintf(opts.out, "Deleted keychain credential for profile %s\n", rt.ProfileName)
+			} else {
+				fmt.Fprintf(opts.out, "No keychain credential found for profile %s\n", rt.ProfileName)
+			}
+			if rt.CredentialSource == "env" {
+				fmt.Fprintf(opts.errOut, "Warning: %s remains set.\n", config.EnvElevenLabsAPIKey)
+			}
+			return nil
+		},
+	}
+}
+
+func resolveRuntime(opts *rootOptions) (config.Runtime, error) {
+	rt, err := config.Resolve(opts.credentialStore, opts.profile)
+	if err == nil && rt.Credential != "" {
+		opts.activeSecrets = append(opts.activeSecrets, rt.Credential)
+	}
+	if err == nil && opts.endpointOverride != "" {
+		rt.BaseURL = opts.endpointOverride
+	}
+	return rt, err
 }
 
 func newDoctorCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
@@ -198,35 +285,40 @@ func newDoctorCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 		Short: "Check config, auth, and API reachability",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			rt, err := config.Resolve(opts.apiKey, opts.baseURL)
+			rt, err := resolveRuntime(opts)
 			if err != nil {
 				return err
 			}
 			data := map[string]any{
-				"version":         opts.version,
-				"config_path":     rt.ConfigPath,
-				"config_found":    rt.ConfigFound,
-				"auth_available":  rt.APIKey != "",
-				"auth_source":     rt.APIKeySource,
-				"base_url":        rt.BaseURL,
-				"base_url_source": rt.BaseURLSource,
+				"version":        opts.version,
+				"config_path":    rt.ConfigPath,
+				"config_found":   rt.ConfigFound,
+				"profile":        rt.ProfileName,
+				"provider":       rt.Provider,
+				"region":         rt.Region,
+				"auth_available": rt.Credential != "",
+				"auth_source":    rt.CredentialSource,
+				"base_url":       rt.BaseURL,
 			}
-			if rt.APIKey == "" {
+			if rt.Credential == "" {
 				if strict {
 					return apperr.New(apperr.CodeAuth, "ElevenLabs authentication is not configured")
 				}
 				data["remote_check"] = "skipped_missing_auth"
-				data["setup"] = "Set ELEVENLABS_API_KEY or run podscribe init --api-key <key>."
+				data["setup"] = "Set ELEVENLABS_API_KEY or run podscribe init."
 			} else {
-				client := elclient.NewClient(rt.BaseURL, rt.APIKey)
-				err := client.Check(ctx)
+				provider, err := providers.New(rt)
+				if err != nil {
+					return err
+				}
+				err = provider.Check(ctx)
 				if err != nil {
 					if strict {
 						return err
 					}
 					data["remote_check"] = "failed"
 					data["api_reachable"] = false
-					data["api_error"] = output.Redact(apperr.Message(err))
+					data["api_error"] = output.RedactSecrets(apperr.Message(err), rt.Credential)
 				} else {
 					data["remote_check"] = "ok"
 					data["api_reachable"] = true
@@ -246,8 +338,9 @@ func newDoctorCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 func printDoctor(w io.Writer, data map[string]any) {
 	fmt.Fprintf(w, "podscribe %v\n", data["version"])
 	fmt.Fprintf(w, "Config: %v (found: %v)\n", data["config_path"], data["config_found"])
+	fmt.Fprintf(w, "Profile: %v (%v, %v)\n", data["profile"], data["provider"], data["region"])
 	fmt.Fprintf(w, "Auth: %v via %v\n", data["auth_available"], data["auth_source"])
-	fmt.Fprintf(w, "Base URL: %v via %v\n", data["base_url"], data["base_url_source"])
+	fmt.Fprintf(w, "Base URL: %v\n", data["base_url"])
 	fmt.Fprintf(w, "Remote check: %v\n", data["remote_check"])
 	if setup, ok := data["setup"]; ok {
 		fmt.Fprintf(w, "Setup: %v\n", setup)
@@ -403,12 +496,15 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		speakers = len(speakerNames)
 	}
 
-	rt, err := config.Resolve(opts.apiKey, opts.baseURL)
+	rt, err := resolveRuntime(opts)
 	if err != nil {
 		return err
 	}
-	client := elclient.NewClient(rt.BaseURL, rt.APIKey)
-	accountNamespace, namespaceSource, err := resolveAccountNamespace(ctx, client, rt.APIKey)
+	provider, err := providers.New(rt)
+	if err != nil {
+		return err
+	}
+	accountNamespace, namespaceSource, err := resolveAccountNamespace(ctx, provider, rt.Credential)
 	if err != nil {
 		return err
 	}
@@ -548,7 +644,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 			"podscribe_attempt_id":        record.AttemptID,
 			"podscribe_account_namespace": accountNamespace,
 		}
-		return submitWebhookTranscription(ctx, opts, client, input.SourceLabel, transcribeReq, input.Size, record, previousCompleted, transcribeOutputMeta{
+		return submitWebhookTranscription(ctx, opts, provider, input.SourceLabel, transcribeReq, input.Size, record, previousCompleted, transcribeOutputMeta{
 			JobKey:                 jobKey,
 			AccountNamespace:       accountNamespace,
 			AccountNamespaceSource: namespaceSource,
@@ -564,7 +660,7 @@ func runTranscribe(ctx context.Context, opts *rootOptions, flags transcribeFlags
 		progress = newTranscribeProgressPrinter(opts.errOut)
 	}
 	transcribeReq.OnUploadProgress = progressCallback(progress)
-	transcript, err := client.CreateTranscript(ctx, transcribeReq)
+	transcript, err := provider.CreateTranscript(ctx, transcribeReq)
 	if progress != nil {
 		progress.Stop()
 	}
@@ -1215,11 +1311,14 @@ func newTranscriptGetCommand(ctx context.Context, opts *rootOptions) *cobra.Comm
 					return err
 				}
 			}
-			rt, err := config.Resolve(opts.apiKey, opts.baseURL)
+			rt, err := resolveRuntime(opts)
 			if err != nil {
 				return err
 			}
-			provider := elclient.NewClient(rt.BaseURL, rt.APIKey)
+			provider, err := providers.New(rt)
+			if err != nil {
+				return err
+			}
 			transcript, err := provider.GetTranscript(ctx, args[0])
 			if err != nil {
 				return err
@@ -1269,11 +1368,14 @@ func newTranscriptDeleteCommand(ctx context.Context, opts *rootOptions) *cobra.C
 			if !yes {
 				return apperr.New(apperr.CodeInvalidInput, "deleting a transcript requires --yes")
 			}
-			rt, err := config.Resolve(opts.apiKey, opts.baseURL)
+			rt, err := resolveRuntime(opts)
 			if err != nil {
 				return err
 			}
-			provider := elclient.NewClient(rt.BaseURL, rt.APIKey)
+			provider, err := providers.New(rt)
+			if err != nil {
+				return err
+			}
 			if err := provider.DeleteTranscript(ctx, args[0]); err != nil {
 				return err
 			}
@@ -1654,18 +1756,26 @@ func newRequestCommand(ctx context.Context, opts *rootOptions) *cobra.Command {
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			rt, err := config.Resolve(opts.apiKey, opts.baseURL)
+			rt, err := resolveRuntime(opts)
 			if err != nil {
 				return err
 			}
-			client := elclient.NewClient(rt.BaseURL, rt.APIKey)
-			raw, err := client.RawGet(ctx, args[0])
+			provider, err := providers.New(rt)
 			if err != nil {
 				return err
 			}
+			rawGetter, ok := provider.(transcription.RawGetter)
+			if !ok {
+				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("provider %q does not support raw requests", rt.Provider))
+			}
+			raw, err := rawGetter.RawGet(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			raw, responseIsJSON := output.SanitizeResponse(raw, rt.Credential)
 			if opts.json {
 				var body any
-				if err := jsondecode.Unmarshal(raw, &body); err != nil {
+				if !responseIsJSON || jsondecode.Unmarshal(raw, &body) != nil {
 					body = string(raw)
 				}
 				return output.JSONSuccess(opts.out, body)

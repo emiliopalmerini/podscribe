@@ -6,7 +6,9 @@ Podscribe owns transcription requests and transcript data. Media preparation is 
 
 - `cmd/podscribe` contains process entrypoint and signal handling only.
 - `internal/cli` owns Cobra commands, validation, progress, cache orchestration, and stdout/stderr contracts.
-- `internal/config` owns config paths, authentication precedence, and base URL resolution.
+- `internal/config` owns secret-free provider profiles, official regional endpoints, and legacy config migration.
+- `internal/credentials` owns the injectable OS-keychain boundary. The production implementation uses the reduced `emiliopalmerini/go-keyring` fork.
+- `internal/providers` constructs the provider selected by a resolved profile, joining its endpoint and credential at one trust boundary.
 - `internal/elevenlabs` wraps SDK setup, seekable file uploads, API error normalization, and read-only raw requests.
 - `internal/jobstore` owns cache identity, compatibility records, lookup, and atomic cache writes.
 - `internal/render` transforms normalized transcript JSON into Markdown, SRT, or VTT.
@@ -16,6 +18,14 @@ Podscribe owns transcription requests and transcript data. Media preparation is 
 - `internal/transcription` defines the narrow provider boundary used by CLI workflows.
 
 There are no packages for extraction, probing, conversion, merging, synchronization, or clipping. Podscribe has no runtime dependency on `ffmpeg` or `ffprobe` and never discovers or executes either program. A shell pipeline may invoke optional external media tooling before Podscribe.
+
+## Credentials And Providers
+
+`~/.podscribe/config.json` is schema version 2 and contains profile metadata only. A profile selects a provider and an official region; its credential is stored under the `podscribe` OS-keychain service with a `<provider>/<profile>` account. `ELEVENLABS_API_KEY` overrides the keychain for ElevenLabs so headless CI and containers do not require a desktop secret service. API-key flags and arbitrary base-URL flags do not exist.
+
+Legacy plaintext config migration writes the credential to the keychain first and atomically rewrites the config only after that succeeds. An interrupted rewrite can leave both copies, but never deletes the only copy. Repeating migration is safe because keychain writes replace the same account.
+
+Provider configuration is resolved before `internal/providers` constructs a client. This prevents a credential from one source being combined with an independently overridden destination. Official endpoints require HTTPS. HTTP is accepted only for loopback integration tests, and the HTTP client refuses redirects to a different origin.
 
 ## Input Boundary
 

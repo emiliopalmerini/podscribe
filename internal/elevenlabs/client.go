@@ -27,8 +27,8 @@ const (
 )
 
 type Client struct {
-	BaseURL        string
-	APIKey         string
+	baseURL        string
+	apiKey         string
 	HTTPClient     *http.Client
 	retryAttempts  int
 	retryBaseDelay time.Duration
@@ -41,8 +41,8 @@ var (
 
 func NewClient(baseURL, apiKey string) *Client {
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
+		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:  apiKey,
 		HTTPClient: &http.Client{
 			Timeout: 30 * time.Minute,
 		},
@@ -138,15 +138,15 @@ func (c *Client) DeleteTranscript(ctx context.Context, id string) error {
 }
 
 func (c *Client) sdkClient() (*el.Client, error) {
-	if strings.TrimSpace(c.APIKey) == "" {
+	if strings.TrimSpace(c.apiKey) == "" {
 		return nil, apperr.New(apperr.CodeAuth, "missing ElevenLabs API key")
 	}
-	if err := validateBaseURL(c.BaseURL); err != nil {
+	if err := validateBaseURL(c.baseURL); err != nil {
 		return nil, err
 	}
 	client, err := el.NewClient(
-		el.WithAuthToken(c.APIKey),
-		el.WithBaseURL(strings.TrimRight(c.BaseURL, "/")),
+		el.WithAuthToken(c.apiKey),
+		el.WithBaseURL(strings.TrimRight(c.baseURL, "/")),
 		el.WithHTTPClient(c.httpClient()),
 		el.WithRetryConfig(c.sdkRetryConfig()),
 	)
@@ -157,10 +157,25 @@ func (c *Client) sdkClient() (*el.Client, error) {
 }
 
 func (c *Client) httpClient() *http.Client {
-	if c.HTTPClient != nil {
-		return c.HTTPClient
+	base := c.HTTPClient
+	if base == nil {
+		base = http.DefaultClient
 	}
-	return http.DefaultClient
+	client := *base
+	configuredCheck := base.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
+			return errors.New("refusing cross-origin API redirect")
+		}
+		if configuredCheck != nil {
+			return configuredCheck(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &client
 }
 
 func (c *Client) sdkRetryConfig() el.RetryConfig {
@@ -207,7 +222,7 @@ func RawGetClient(baseURL, apiKey string) *Client {
 }
 
 func (c *Client) RawGet(ctx context.Context, path string) ([]byte, error) {
-	if c.APIKey == "" {
+	if c.apiKey == "" {
 		return nil, apperr.New(apperr.CodeAuth, "missing ElevenLabs API key")
 	}
 	if !strings.HasPrefix(path, "/v1/") {
@@ -230,15 +245,15 @@ func (c *Client) newAPIRequest(ctx context.Context, method, endpoint, buildError
 	if err != nil {
 		return nil, apperr.Wrap(apperr.CodeInvalidInput, buildError, err)
 	}
-	req.Header.Set("xi-api-key", c.APIKey)
+	req.Header.Set("xi-api-key", c.apiKey)
 	return req, nil
 }
 
 func (c *Client) endpoint(path string) (string, error) {
-	if err := validateBaseURL(c.BaseURL); err != nil {
+	if err := validateBaseURL(c.baseURL); err != nil {
 		return "", err
 	}
-	return strings.TrimRight(c.BaseURL, "/") + path, nil
+	return strings.TrimRight(c.baseURL, "/") + path, nil
 }
 
 func validateBaseURL(baseURL string) error {
@@ -249,7 +264,25 @@ func validateBaseURL(baseURL string) error {
 	if err != nil || base.Scheme == "" || base.Host == "" {
 		return apperr.New(apperr.CodeConfig, "invalid ElevenLabs base URL")
 	}
+	if base.User != nil || base.RawQuery != "" || base.Fragment != "" || (base.Path != "" && base.Path != "/") {
+		return apperr.New(apperr.CodeConfig, "invalid ElevenLabs base URL")
+	}
+	if base.Scheme != "https" && !(base.Scheme == "http" && isLoopbackHost(base.Hostname())) {
+		return apperr.New(apperr.CodeConfig, "ElevenLabs base URL must use HTTPS")
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
 }
 
 func (c *Client) do(ctx context.Context, buildRequest func(context.Context) (*http.Request, error)) ([]byte, error) {

@@ -21,26 +21,43 @@ Prebuilt release archives for macOS, Linux, and Windows are published from tagge
 
 ## Configure
 
-Authentication is resolved in this order:
+Podscribe uses named provider profiles. Local credentials are stored in the OS
+keychain, never in `~/.podscribe/config.json` or command-line arguments:
 
-1. `--api-key`
-2. `ELEVENLABS_API_KEY`
-3. `~/.podscribe/config.json`
+```bash
+podscribe init
+podscribe doctor
+```
 
-Environment variables are usually the safest day-to-day option:
+`init` reads the ElevenLabs API key from a terminal without echoing it. Select a
+named profile or residency region when needed:
+
+```bash
+podscribe --profile work init --provider elevenlabs --region eu
+podscribe --profile work doctor
+```
+
+Supported ElevenLabs regions are `global`, `eu`, and `india`. Their official
+HTTPS endpoints are selected by the provider; arbitrary base URLs are not
+accepted. Remove a profile's keychain credential with:
+
+```bash
+podscribe --profile work logout
+```
+
+For CI, containers, and Linux sessions without Secret Service, the provider
+environment variable takes precedence over the keychain:
 
 ```bash
 export ELEVENLABS_API_KEY=...
 podscribe doctor
 ```
 
-Or store local configuration:
-
-```bash
-podscribe init --api-key ...
-```
-
-`--base-url` can select an ElevenLabs residency endpoint. The default is `https://api.elevenlabs.io`.
+On first use, a legacy plaintext `api_key` is written to the keychain before the
+config is atomically rewritten as a secret-free version 2 profile. Migration
+stops without changing the old file if the keychain write fails. A legacy
+custom `base_url` must be removed or changed to an official residency endpoint
+before migration.
 
 ## Transcribe
 
@@ -201,7 +218,7 @@ Cache identity includes:
 
 - the prepared input bytes;
 - the provider-visible upload filename;
-- the ElevenLabs account namespace and base URL;
+- the provider account namespace and official regional endpoint;
 - all remote transcription options, including `--multi-channel` and `--file-format`;
 - the `podscribe:prepared-media:v2` input contract.
 
@@ -224,7 +241,7 @@ Global `--json` emits status envelopes for commands such as `doctor`, `submit`, 
 }
 ```
 
-Errors use the same envelope when `--json` is active. Without it, errors go to stderr. Secrets are redacted. Invalid input exits with status 2, SIGINT with 130, SIGTERM with 143, and other failures with 1.
+Errors use the same envelope when `--json` is active. Without it, errors go to stderr. Known credential fields and active credential values are redacted from raw API responses; token-like fields are redacted from errors. Invalid input exits with status 2, SIGINT with 130, SIGTERM with 143, and other failures with 1.
 
 ## Development
 

@@ -40,11 +40,9 @@ func TestTranscribeWritesNormalizedJSONAndDirectlyUploadsVideo(t *testing.T) {
 	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
-		"--api-key", "test-key",
-		"--base-url", server.URL,
+	err := executeRemoteTest(context.Background(), []string{
 		"transcribe", video,
-	}, strings.NewReader(""), &stdout, &stderr, "test")
+	}, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "test-key")
 	if err != nil {
 		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -93,13 +91,11 @@ func TestTranscribeStdinUsesExactInputNameAndCleansSpool(t *testing.T) {
 	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
+	err := executeRemoteTest(context.Background(), []string{
 		"--quiet",
-		"--api-key", "test-key",
-		"--base-url", server.URL,
 		"transcribe", "-",
 		"--input-name", "episode.flac",
-	}, strings.NewReader("streamed flac bytes"), &stdout, &stderr, "test")
+	}, strings.NewReader("streamed flac bytes"), &stdout, &stderr, "test", server.URL, "test-key")
 	if err != nil {
 		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -127,12 +123,10 @@ func TestTranscribeRejectsEmptyStdin(t *testing.T) {
 	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
-		"--api-key", "test-key",
-		"--base-url", server.URL,
+	err := executeRemoteTest(context.Background(), []string{
 		"transcribe", "-",
 		"--input-name", "episode.flac",
-	}, strings.NewReader(""), &stdout, &stderr, "test")
+	}, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "test-key")
 	if err == nil || apperr.Code(err) != apperr.CodeInvalidInput || !strings.Contains(stderr.String(), "stdin is empty") {
 		t.Fatalf("error = %v; stderr = %q", err, stderr.String())
 	}
@@ -148,7 +142,7 @@ func TestTranscribeValidatesArgumentsAndAuthBeforeReadingStdin(t *testing.T) {
 	}{
 		{
 			name: "file format",
-			args: []string{"--api-key", "test-key", "transcribe", "-", "--input-name", "episode.flac", "--file-format", "wav"},
+			args: []string{"transcribe", "-", "--input-name", "episode.flac", "--file-format", "wav"},
 		},
 		{
 			name: "authentication",
@@ -156,7 +150,7 @@ func TestTranscribeValidatesArgumentsAndAuthBeforeReadingStdin(t *testing.T) {
 		},
 		{
 			name: "JSON status mode",
-			args: []string{"--json", "--api-key", "test-key", "transcribe", "-", "--input-name", "episode.flac"},
+			args: []string{"--json", "transcribe", "-", "--input-name", "episode.flac"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,12 +183,10 @@ func TestTranscribeRejectsInvalidRemoteAuthBeforeReadingStdin(t *testing.T) {
 	in := &countingReader{data: []byte("must not be read")}
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
-		"--api-key", "invalid-key",
-		"--base-url", server.URL,
+	err := executeRemoteTest(context.Background(), []string{
 		"transcribe", "-",
 		"--input-name", "episode.flac",
-	}, in, &stdout, &stderr, "test")
+	}, in, &stdout, &stderr, "test", server.URL, "invalid-key")
 	if err == nil || apperr.Code(err) != apperr.CodeAuth {
 		t.Fatalf("Execute() error = %v", err)
 	}
@@ -235,12 +227,10 @@ func TestTranscribeOutWritesSameJSONAndLeavesStdoutEmpty(t *testing.T) {
 	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
-		"--api-key", "test-key",
-		"--base-url", server.URL,
+	err := executeRemoteTest(context.Background(), []string{
 		"transcribe", media,
 		"--out", outPath,
-	}, strings.NewReader(""), &stdout, &stderr, "test")
+	}, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "test-key")
 	if err != nil {
 		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -265,13 +255,11 @@ func TestTranscribeOutWritesSameJSONAndLeavesStdoutEmpty(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	err = Execute(context.Background(), []string{
+	err = executeRemoteTest(context.Background(), []string{
 		"--quiet",
-		"--api-key", "rotated-key",
-		"--base-url", server.URL,
 		"transcribe", media,
 		"--out", "-",
-	}, strings.NewReader(""), &stdout, &stderr, "test")
+	}, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "rotated-key")
 	if err != nil {
 		t.Fatalf("Execute(--out -) error = %v", err)
 	}
@@ -295,14 +283,12 @@ func TestTranscribeSendsPreparedMultichannelOptions(t *testing.T) {
 	defer server.Close()
 
 	var stdout, stderr bytes.Buffer
-	err := Execute(context.Background(), []string{
+	err := executeRemoteTest(context.Background(), []string{
 		"--quiet",
-		"--api-key", "test-key",
-		"--base-url", server.URL,
 		"transcribe", media,
 		"--multi-channel",
 		"--file-format", "pcm_s16le_16",
-	}, strings.NewReader(""), &stdout, &stderr, "test")
+	}, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "test-key")
 	if err != nil {
 		t.Fatalf("Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
@@ -335,15 +321,15 @@ func TestTranscribeCachesBeforeWritingToBrokenPipe(t *testing.T) {
 	capture := &transcribeCapture{}
 	server := newPreparedMediaServer(t, capture)
 	defer server.Close()
-	args := []string{"--quiet", "--api-key", "test-key", "--base-url", server.URL, "transcribe", media}
+	args := []string{"--quiet", "transcribe", media}
 
 	var stderr bytes.Buffer
-	if err := Execute(context.Background(), args, strings.NewReader(""), brokenWriter{}, &stderr, "test"); err == nil {
+	if err := executeRemoteTest(context.Background(), args, strings.NewReader(""), brokenWriter{}, &stderr, "test", server.URL, "test-key"); err == nil {
 		t.Fatal("Execute() error = nil, want broken pipe")
 	}
 	var stdout bytes.Buffer
 	stderr.Reset()
-	if err := Execute(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test"); err != nil {
+	if err := executeRemoteTest(context.Background(), args, strings.NewReader(""), &stdout, &stderr, "test", server.URL, "test-key"); err != nil {
 		t.Fatalf("cached Execute() error = %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
 	}
 	assertNormalizedTranscript(t, stdout.Bytes())
