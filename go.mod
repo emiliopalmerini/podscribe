@@ -4,7 +4,7 @@ go 1.26.5
 
 require (
 	github.com/bytedance/sonic v1.15.2
-	github.com/emiliopalmerini/elevenlabs-go v0.4.0
+	github.com/emiliopalmerini/elevenlabs-go v0.6.0
 	github.com/emiliopalmerini/go-keyring v0.2.9-0.20260821103614-fb2c10bc580c
 	github.com/spf13/cobra v1.10.1
 	golang.org/x/sys v0.47.0

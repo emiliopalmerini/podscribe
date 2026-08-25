@@ -10,8 +10,8 @@ github.com/danieljoos/wincred v1.2.3/go.mod h1:6qqX0WNrS4RzPZ1tnroDzq9kY3fu1KwE7
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
-github.com/emiliopalmerini/elevenlabs-go v0.4.0 h1:RDOZr8YNhjCcCpNbp0vd5/43KjfvpAiyeJyRCsI42g0=
-github.com/emiliopalmerini/elevenlabs-go v0.4.0/go.mod h1:Nnxc0UehZBz/B7sWunsXDyYozPc+eQPtlV38RG/SCms=
+github.com/emiliopalmerini/elevenlabs-go v0.6.0 h1:9ce71YSvx47n/pem+KKTlC2Eyz/I/mY72WVxbeIzGvI=
+github.com/emiliopalmerini/elevenlabs-go v0.6.0/go.mod h1:Nnxc0UehZBz/B7sWunsXDyYozPc+eQPtlV38RG/SCms=
 github.com/emiliopalmerini/go-keyring v0.2.9-0.20260821103614-fb2c10bc580c h1:1Hlv2eRNK3mthNcv5QV8Wo9hAioLc5LSKePbtR0A4SY=
 github.com/emiliopalmerini/go-keyring v0.2.9-0.20260821103614-fb2c10bc580c/go.mod h1:8uR0W9MSn5TtjerJu9aVoceqtUWuy5mCS/qTKtoUmOg=
 github.com/godbus/dbus/v5 v5.2.2 h1:TUR3TgtSVDmjiXOgAAyaZbYmIeP3DPkld3jgKGV8mXQ=
