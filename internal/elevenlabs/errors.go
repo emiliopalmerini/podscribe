@@ -55,7 +55,13 @@ func newAPIErrorFromSDK(err *el.APIError) error {
 		Validation:      summarizeSDKValidation(err.Validation),
 	}
 	apiErr.redact()
-	return apperr.Wrap(apiErr.code(), apiErr.message(), apiErr)
+
+	code := apiErr.code()
+	if err.IsInsufficientCredits() {
+		code = apperr.CodeQuota
+	}
+
+	return apperr.Wrap(code, apiErr.messageForCode(code), apiErr)
 }
 
 func parseAPIError(res *http.Response, body []byte) *APIError {
@@ -163,8 +169,12 @@ func (e *APIError) code() string {
 }
 
 func (e *APIError) message() string {
+	return e.messageForCode(e.code())
+}
+
+func (e *APIError) messageForCode(code string) string {
 	message := firstNonEmpty(e.ProviderMessage, e.Body)
-	switch e.code() {
+	switch code {
 	case apperr.CodeQuota:
 		return withRequestMeta("ElevenLabs quota exceeded", message, e)
 	case apperr.CodeAuth:

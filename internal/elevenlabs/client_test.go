@@ -549,6 +549,23 @@ func TestAPIErrorIncludesStatus(t *testing.T) {
 	}
 }
 
+func TestSDKInsufficientCreditsMapsToQuotaError(t *testing.T) {
+	err := newAPIErrorFromSDK(&sdk.APIError{
+		StatusCode:      http.StatusPaymentRequired,
+		Status:          "402 Payment Required",
+		ProviderType:    sdk.ErrorTypePaymentRequired,
+		ProviderCode:    sdk.ErrorCodeInsufficientCredits,
+		ProviderMessage: "This request requires more credits than remain in the workspace.",
+	})
+
+	if got := apperr.Code(err); got != apperr.CodeQuota {
+		t.Fatalf("error code = %q, want %q; error = %v", got, apperr.CodeQuota, err)
+	}
+	if !strings.Contains(err.Error(), "ElevenLabs quota exceeded") {
+		t.Fatalf("error = %q, want quota message", err)
+	}
+}
+
 func TestAPIErrorParsesProviderFailures(t *testing.T) {
 	tests := []struct {
 		name     string
