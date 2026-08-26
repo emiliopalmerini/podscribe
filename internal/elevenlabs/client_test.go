@@ -462,7 +462,7 @@ func TestRawGetRetriesRateLimit(t *testing.T) {
 	}
 }
 
-func TestTranscribeRetriesConnectionErrorsWithFreshMultipartRequest(t *testing.T) {
+func TestTranscribeDoesNotRetryConnectionErrors(t *testing.T) {
 	audio := t.TempDir() + "/episode.mp3"
 	if err := osWriteFile(audio, []byte("fake audio")); err != nil {
 		t.Fatalf("write fixture: %v", err)
@@ -473,61 +473,20 @@ func TestTranscribeRetriesConnectionErrorsWithFreshMultipartRequest(t *testing.T
 	client.retryBaseDelay = 0
 	client.HTTPClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		attempts++
-		if attempts == 1 {
-			_ = req.Body.Close()
-			return nil, retryableDialError()
-		}
-		if req.Method != http.MethodPost || req.URL.Path != "/v1/speech-to-text" {
-			t.Fatalf("request = %s %s", req.Method, req.URL.Path)
-		}
-		reader, err := req.MultipartReader()
-		if err != nil {
-			t.Fatalf("MultipartReader() error = %v", err)
-		}
-		var fileContent string
-		for {
-			part, err := reader.NextPart()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				t.Fatalf("NextPart() error = %v", err)
-			}
-			b, err := io.ReadAll(part)
-			if err != nil {
-				t.Fatalf("ReadAll(part) error = %v", err)
-			}
-			if part.FormName() == "file" {
-				fileContent = string(b)
-			}
-		}
-		if fileContent != "fake audio" {
-			t.Fatalf("file content = %q", fileContent)
-		}
-		return jsonResponse(req, http.StatusOK, `{"language_code":"en","text":"Hello","words":[],"transcription_id":"tx_123"}`), nil
+		return nil, retryableDialError()
 	})}
 
-	resp, err := client.CreateTranscript(context.Background(), sdk.CreateTranscriptRequest{
+	_, err := client.CreateTranscript(context.Background(), sdk.CreateTranscriptRequest{
 		File:                  transcriptFileForTest(t, audio),
 		ModelID:               "scribe_v2",
 		TagAudioEvents:        boolPtr(true),
 		TimestampsGranularity: "word",
 	})
-	if err != nil {
-		t.Fatalf("CreateTranscript() error = %v", err)
+	if err == nil || apperr.Code(err) != apperr.CodeNetwork {
+		t.Fatalf("CreateTranscript() error = %v, want network error", err)
 	}
-	if attempts != 2 {
-		t.Fatalf("attempts = %d, want 2", attempts)
-	}
-	if resp.TranscriptionID != "tx_123" {
-		t.Fatalf("transcription ID = %q", resp.TranscriptionID)
-	}
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		t.Fatalf("marshal transcript: %v", err)
-	}
-	if !json.Valid(raw) {
-		t.Fatalf("raw response is not JSON: %q", string(raw))
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
 	}
 }
 
